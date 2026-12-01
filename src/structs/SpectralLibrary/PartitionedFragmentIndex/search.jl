@@ -348,6 +348,9 @@ end
 
 Process the scored counter for one scan. Dispatches on strategy type.
 Returns updated write position (for EmitToBuffer) or 0 (for EmitToAccumulator).
+
+Consumes the counter: every touched count is zeroed as it is read and `lc.size` returns to 1, so `lc` is ready
+for the next scan without a second pass over the same counts.
 """
 @inline function emit_candidates!(s::EmitToBuffer{F, G}, lc::Counter{I, UInt8},
         l2g::Vector{UInt32}, si::Int, scan_irt::Float32, scan_im::Float32,
@@ -356,20 +359,31 @@ Returns updated write position (for EmitToBuffer) or 0 (for EmitToAccumulator).
         tid::Int, si_buf::Vector{Int32}, pid_buf::Vector{UInt32}, wp::Int) where {F<:AbstractBitVecFilter, G, I<:Unsigned}
     sf = s.sf
     gate = s.gate
+    ids = lc.ids
+    counts = lc.counts
+    # Pass 1: zero each touched count and move the passing local IDs to the front of `ids`, advancing by the
+    # boolean. Few IDs pass (2.4% on Astral, ~7,900 touched per visit), so the l2g lookup and the buffer writes
+    # are left to pass 2, which sees only the survivors. Order is preserved.
+    n_pass = 0
     @inbounds for i in 1:(lc.size - 1)
-        lid = lc.ids[i]
-        score = lc.counts[lid]
-        passes_filter(sf, score) || continue
-        global_pid = l2g[lid]
-        passes_im_gate(gate, global_pid, scan_im) || continue
-        wp += 1
-        if wp > length(pid_buf)
-            new_len = length(pid_buf) * 2
-            resize!(si_buf, new_len)
-            resize!(pid_buf, new_len)
-        end
-        si_buf[wp] = Int32(si)
-        pid_buf[wp] = global_pid
+        lid = ids[i]
+        score = counts[lid]
+        counts[lid] = 0x00
+        ids[n_pass + 1] = lid
+        n_pass += passes_filter(sf, score)
+    end
+    lc.size = 1
+    if wp + n_pass > length(pid_buf)
+        new_len = max(length(pid_buf) * 2, wp + n_pass)
+        resize!(si_buf, new_len)
+        resize!(pid_buf, new_len)
+    end
+    si32 = Int32(si)
+    @inbounds for j in 1:n_pass
+        global_pid = l2g[ids[j]]
+        si_buf[wp + 1] = si32
+        pid_buf[wp + 1] = global_pid
+        wp += passes_im_gate(gate, global_pid, scan_im)
     end
     return wp
 end
@@ -386,6 +400,7 @@ end
     @inbounds for i in 1:(lc.size - 1)
         lid = lc.ids[i]
         score = lc.counts[lid]
+        lc.counts[lid] = 0x00
         count_ones(score) < acc_min && continue
         global_pid = l2g[lid]
         # Prec m/z filter (partition edges)
@@ -395,6 +410,7 @@ end
         abs(prec_irts[global_pid] - scan_irt) > irt_tol && continue
         accumulate!(acc, tid, global_pid, score)
     end
+    lc.size = 1
     return wp  # unchanged for accumulator mode
 end
 
@@ -640,7 +656,6 @@ function _run_thread(tid::Int, emit::E,
                 scan_prec_min[si], scan_prec_max[si],
                 precursor_mzs, tid, si_buf, pid_buf, wp)
 
-            reset!(lc)
             scan_i += n_threads
         end
     end

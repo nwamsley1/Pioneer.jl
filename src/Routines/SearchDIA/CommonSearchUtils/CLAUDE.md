@@ -61,7 +61,7 @@ The compiler emits one specialization of `run_fused!` per concrete `K`, folding 
 - **Pre-allocated buffers** on `SimpleLibrarySearch` reused across scans within a file
 - **`@inbounds @fastmath`** in hot loops after careful validation
 - **Sparse storage** via `SparseArrayFused` (5-array CSC layout with packed UInt8 meta)
-- **Counter-based scoring** in fragment-index search (branchless `inc!` / `or!`)
+- **Counter-based scoring** in fragment-index search (branchless `or!`)
 - **Counting-sort merges** in `_collect_frag_index_results!`
 
 ## Testing
@@ -83,8 +83,8 @@ Per-helper unit tests live in `test/UnitTests/`:
   peak intensity, empty fragment lists, full unscored_psms field
   contract (b/y/p ions, longest_y, best_rank, error accumulation)
 - `test_sort_detailed_fragments.jl` — 22 tests for the BuildSpecLib m/z-sort helper
-- `test_counter.jl` — 468 tests for `Counter`, `CountFilter`, `LUTFilter`,
-  `PatternAccumulator`, `filter_counter!`
+- `test_counter.jl` — 456 tests for `Counter`, `CountFilter`, `LUTFilter`,
+  `PatternAccumulator`
 
 Total: **818 unit tests** on the fused match pipeline + Counter, all in <2s.
 

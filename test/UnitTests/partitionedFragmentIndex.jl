@@ -137,7 +137,7 @@ function brute_force_query!(counter::Counter{UInt16, UInt8},
         if soa.highs[j] >= frag_mz_min && soa.lows[j] <= frag_mz_max
             for fi in soa.first_bins[j]:soa.last_bins[j]
                 frag = fragments[fi]
-                Pioneer.inc!(counter, getPrecID(frag), getScore(frag))
+                Pioneer.or!(counter, getPrecID(frag), getScore(frag))
             end
         end
     end
@@ -271,15 +271,12 @@ end
         # Counter
         lc = Counter(UInt16, UInt8, 100)
         @test lc.size == 1
-        Pioneer.inc!(lc, UInt16(5), UInt8(3))
+        Pioneer.or!(lc, UInt16(5), UInt8(3))
         @test lc.counts[5] == UInt8(3)
         @test lc.size == 2
-        Pioneer.inc!(lc, UInt16(5), UInt8(2))
-        @test lc.counts[5] == UInt8(5)
+        Pioneer.or!(lc, UInt16(5), UInt8(4))
+        @test lc.counts[5] == UInt8(7)
         @test lc.size == 2  # no new encounter
-        Pioneer.reset!(lc)
-        @test lc.size == 1
-        @test lc.counts[5] == UInt8(0)
 
         # LocalPartition
         soa2, frags = make_soa_frag_bins(n_bins=5, start_mz=100.0f0, bin_width=1.0f0,
@@ -535,7 +532,7 @@ end
             for edges in (getFragBins(partition).lows, getFragBins(partition).highs)
                 boundary_masses = Union{Missing, Float32}[edges[1:5]...]
                 reference = Counter(UInt16, UInt8, 17)
-                Pioneer.reset!(counter)
+                counter = Counter(UInt16, UInt8, 17)
                 model = MassErrorModel(0.0f0, (0.0f0, 0.0f0))
                 brute_force_partition_windows!(reference, partition, 0.0f0, 5.0f0,
                     boundary_masses, tied_intensities, model; intensity_threshold=10.0f0)
@@ -558,7 +555,7 @@ end
             previous_low = Float32[]
             for (scan_masses, scan_intensities, model, threshold) in scans
                 counted = PartitionWindowCountingModel(model, Ref(0))
-                Pioneer.reset!(counter)
+                counter = Counter(UInt16, UInt8, 17)
                 reference = Counter(UInt16, UInt8, 17)
                 brute_force_partition_windows!(reference, partition, 0.0f0, 5.0f0,
                     scan_masses, scan_intensities, model; intensity_threshold=threshold)

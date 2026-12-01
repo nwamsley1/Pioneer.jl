@@ -124,7 +124,14 @@ end
         si = Int32[0 for _ in 1:4]; pid = UInt32[0 for _ in 1:4]
         wp = emit_candidates!(EmitToBuffer(CountFilter(UInt8(3)), nothing), c, l2g, 5, 0.0f0, 0.0f0,
                               0.0f0, 0.0f0, Float32[], 1, si, pid, 0)
-        @test wp == 2 && sort(pid[1:wp]) == UInt32[6, 139_998] && all(==(Int32(5)), si[1:wp])
+        @test wp == 2 && pid[1:wp] == UInt32[6, 139_998] && all(==(Int32(5)), si[1:wp])   # encounter order kept
+        @test c.size == 1 && all(iszero, c.counts)                                         # counter consumed
+        # a full buffer grows to fit the survivors
+        Pioneer.or!(c, UInt32(7), UInt8(0x07)); Pioneer.or!(c, UInt32(9), UInt8(0x07)); Pioneer.or!(c, UInt32(8), UInt8(0x01))
+        si1 = Int32[0]; pid1 = UInt32[0]
+        wp = emit_candidates!(EmitToBuffer(CountFilter(UInt8(3)), nothing), c, l2g, 6, 0.0f0, 0.0f0,
+                              0.0f0, 0.0f0, Float32[], 1, si1, pid1, 1)
+        @test wp == 3 && pid1[2:3] == UInt32[14, 18] && si1[2:3] == Int32[6, 6] && c.size == 1
     end
 
     @testset "resolve_local_id_type (\"auto\" / explicit)" begin

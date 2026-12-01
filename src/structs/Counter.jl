@@ -10,7 +10,7 @@
 Array-backed sparse counter for accumulating scores by integer key.
 Used in fragment index search to count matching fragments per precursor.
 
-The branchless `inc!` algorithm avoids branch misprediction in the hot loop:
+The branchless `or!` algorithm avoids branch misprediction in the hot loop:
 instead of `if counts[id]==0 then track id`, it unconditionally writes the id
 and increments size by the boolean `counts[id]===zero(C)`.
 
@@ -195,21 +195,6 @@ scratch_counters(s::FragIndexScratch, ::Type{UInt16}) = s.counters
 scratch_counters(s::FragIndexScratch, ::Type{UInt32}) = s.counters32
 
 """
-    inc!(c::Counter, id, score)
-
-Accumulate `score` for `id`. Branchless: tracks new ids without branching.
-"""
-function inc!(c::Counter{I,C}, id::I, pred_intensity::C) where {I,C<:Unsigned}
-    @inbounds @fastmath begin
-        no_previous_encounter = c.counts[id]===zero(C)
-        c.ids[c.size] = id
-        c.size += no_previous_encounter
-        c.counts[id] += pred_intensity;
-    end
-    return nothing
-end
-
-"""
     or!(c::Counter, id, mask)
 
 Bitwise-OR `mask` into `id`. Branchless: tracks new ids without branching.
@@ -222,41 +207,5 @@ function or!(c::Counter{I,C}, id::I, mask::C) where {I,C<:Unsigned}
         c.size += no_previous_encounter
         c.counts[id] |= mask
     end
-    return nothing
-end
-
-"""
-    filter_counter!(c::Counter, f::AbstractBitVecFilter) -> Int
-
-Compact passing IDs to the front of `c.ids[1:n_pass]` in-place.
-Returns the number of passing IDs. After this call, `c.ids[1:n_pass]`
-contains only IDs whose bitmask passes the filter, and `c.counts` still
-holds the original scores for lookup.
-
-Does NOT reset the counter — call `reset!` after reading the results.
-"""
-function filter_counter!(c::Counter{I,C}, f::AbstractBitVecFilter) where {I,C<:Unsigned}
-    n_pass = 0
-    @inbounds for i in 1:(c.size - 1)
-        id = c.ids[i]
-        if passes_filter(f, c.counts[id])
-            n_pass += 1
-            c.ids[n_pass] = id
-        end
-    end
-    return n_pass
-end
-
-"""
-    reset!(c::Counter)
-
-Zero out all tracked ids and counts, reset size to 1.
-"""
-function reset!(c::Counter{I,C}) where {I,C<:Unsigned}
-    @inbounds for i in 1:(c.size - 1)
-        c.counts[c.ids[i]] = zero(C)
-        c.ids[i] = zero(I)
-    end
-    c.size = 1
     return nothing
 end
