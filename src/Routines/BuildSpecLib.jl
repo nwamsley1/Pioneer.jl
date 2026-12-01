@@ -41,6 +41,19 @@ function gc_concurrent_sweep_enabled(; nmark::Integer = Base.JLOptions().nmarkth
 end
 
 """
+    _record_stage!(timings, name, t)
+
+Store a stage's `@timed` result and log it right away with the process's peak RSS so far, so the stage that
+raises the peak is visible even when a later stage crashes before the final performance report.
+"""
+function _record_stage!(timings::Dict{String, Any}, name::String, t)
+    timings[name] = t
+    @user_info @sprintf("Stage %-32s %9.1f s  alloc %8.2f GB  peak RSS so far %7.2f GB",
+                        name, t.time, t.bytes / 1024^3, peak_rss() / 1024^3)
+    return t
+end
+
+"""
     BuildSpecLib(params_path::String)
 
 Main function to build a spectral library from parameters. Executes a series of steps:
@@ -57,8 +70,22 @@ Output:
 - Generates a spectral library in the specified output directory
 - Creates a detailed log file with timing and performance metrics
 - Returns nothing
+
+With the hidden experimental option
+`library_params.mock_predictions = true`, every Koina request is answered by `SyntheticKoinaClient` (fast, offline,
+non-physical predictions; `library_params.mock_frags_per_prec` fragments per precursor, default 20) to measure a
+build's memory and runtime without waiting on Koina. Such a library is not usable for searching.
 """
 function BuildSpecLib(params_path::String)
+    lp = get(JSON.parsefile(params_path), "library_params", Dict{String, Any}())
+    if get(lp, "mock_predictions", false) === true
+        client = SyntheticKoinaClient(n_frags_per_prec = Int(get(lp, "mock_frags_per_prec", 20)), realistic_ions = true)
+        return with_koina_client(() -> _build_spec_lib(params_path), client)
+    end
+    return _build_spec_lib(params_path)
+end
+
+function _build_spec_lib(params_path::String)
     # Clean up any old file handlers in case the program crashed
     GC.gc()
     timings = Dict{String, Any}()
@@ -141,7 +168,7 @@ function BuildSpecLib(params_path::String)
             )
             nothing
         end
-        timings["Directory Setup"] = setup_timing
+        _record_stage!(timings, "Directory Setup", setup_timing)
 
         # Get fragment bounds
         @user_info "Detecting fragment bounds..."
@@ -168,7 +195,7 @@ function BuildSpecLib(params_path::String)
             @user_info "Precursor m/z range: ($prec_mz_min, $prec_mz_max)"
             nothing
         end
-        timings["Fragment Bound Detection"] = bounds_timing
+        _record_stage!(timings, "Fragment Bound Detection", bounds_timing)
 
         N_PRECURSORS = 0
         N_FRAGMENTS = 0
@@ -197,70 +224,96 @@ function BuildSpecLib(params_path::String)
                 @user_info "Using retention time model: $rt_model"
                 nothing
             end
-            timings["Model Validation"] = model_timing
+            _record_stage!(timings, "Model Validation", model_timing)
 
             mz_to_ev_interp = missing
 
-            # Chronologer prediction workflow
-            @user_info "Preparing chronologer workflow..."
-            chrono_prep_timing = @timed begin
-                prepare_chronologer_input(params,
-                                        mz_to_ev_interp,
-                                        prec_mz_min,
-                                        prec_mz_max,
-                                        chronologer_in_path,
-                                        joinpath(lib_dir, "proteins_table.arrow"))
-                nothing
-            end
-            timings["Chronologer Preparation"] = chrono_prep_timing
-
-            @user_info "Predicting retention times..."
-            rt_timing = @timed begin
-                predict_retention_times(chronologer_in_path, chronologer_out_path; rt_model = rt_model)
-                nothing
-            end
-            timings["Retention Time Prediction"] = rt_timing
-
-            # Optional ion-mobility prediction appends `ccs` and
-            # `inv_ion_mobility` columns; it writes a new file, so track
-            # which file feeds parse_chronologer_output.
-            predictions_path = chronologer_out_path
+            iso_mod_to_mass = Dict{String, Float32}()
             im_model = String(get(_params.library_params, "im_model", ""))
-            if !isempty(im_model)
-                @user_info "Predicting ion mobility with $im_model..."
-                im_timing = @timed begin
-                    predictions_path = joinpath(chronologer_dir, "precursors_for_chronologer_rt_im.arrow")
-                    predict_ion_mobility(chronologer_out_path, predictions_path, im_model)
+            # Libraries with isotope_mod_groups (not covered by the streaming builder) use the in-memory precursor stages.
+            im_task = nothing
+            streamed_precursors = streaming_precursor_table_supported(params)
+            if streamed_precursors
+                # Precursor table straight from the FASTA (digest, mods, entrapments, decoys, m/z filter, retention
+                # times, final order) without the in-memory Chronologer tables; same precursors.arrow.
+                @user_info "Building the precursor table..."
+                precursors_arrow_path = joinpath(lib_dir, "precursors.arrow")
+                raw_fragments_arrow_path = joinpath(lib_dir, "raw_fragments.arrow")
+                precursor_timing = @timed begin
+                    build_precursor_table_streaming(params, prec_mz_min, prec_mz_max, precursors_arrow_path,
+                                                    joinpath(lib_dir, "proteins_table.arrow"))
+                    safeRm(raw_fragments_arrow_path; force=true)
                     nothing
                 end
-                timings["Ion Mobility Prediction"] = im_timing
+                _record_stage!(timings, "Precursor Table", precursor_timing)
+                # Ion mobility: the same prediction the in-memory path runs on the Chronologer output, here on the
+                # streamed table, in a task alongside fragment prediction (a different Koina model); its columns
+                # (`ccs`, `inv_ion_mobility`) are added when the final table is written.
+                if !isempty(im_model)
+                    @user_info "Predicting ion mobility with $im_model (alongside fragment prediction)..."
+                    im_task = spawn_streamed_ion_mobility(precursors_arrow_path, im_model)
+                end
+            else
+                # Chronologer prediction workflow
+                @user_info "Preparing chronologer workflow..."
+                chrono_prep_timing = @timed begin
+                    prepare_chronologer_input(params,
+                                            mz_to_ev_interp,
+                                            prec_mz_min,
+                                            prec_mz_max,
+                                            chronologer_in_path,
+                                            joinpath(lib_dir, "proteins_table.arrow"))
+                    nothing
+                end
+                _record_stage!(timings, "Chronologer Preparation", chrono_prep_timing)
+
+                @user_info "Predicting retention times..."
+                rt_timing = @timed begin
+                    predict_retention_times(chronologer_in_path, chronologer_out_path; rt_model = rt_model)
+                    nothing
+                end
+                _record_stage!(timings, "Retention Time Prediction", rt_timing)
+
+                # Optional ion-mobility prediction appends `ccs` and
+                # `inv_ion_mobility` columns; it writes a new file, so track
+                # which file feeds parse_chronologer_output.
+                predictions_path = chronologer_out_path
+                if !isempty(im_model)
+                    @user_info "Predicting ion mobility with $im_model..."
+                    im_timing = @timed begin
+                        predictions_path = joinpath(chronologer_dir, "precursors_for_chronologer_rt_im.arrow")
+                        predict_ion_mobility(chronologer_out_path, predictions_path, im_model)
+                        nothing
+                    end
+                    _record_stage!(timings, "Ion Mobility Prediction", im_timing)
+                end
+                # Parse results and prepare for fragment prediction
+                parse_timing = @timed begin
+                    iso_mod_to_mass = Dict{String, Float32}()
+                    precursors_arrow_path = parse_chronologer_output(
+                        predictions_path,
+                        lib_dir,
+                        Dict{String,Int8}(),
+                        iso_mod_to_mass,
+                        params["isotope_mod_groups"],
+                        3.0f0  # rt_bin_tol for precursor sorting (matches fragment index)
+                    )
+                    #println("precursors_arrow_path $precursors_arrow_path")
+                    # Cleanup temporary files. Use safeRm (GC + retry + rename
+                    # fallback): on Windows the just-read Arrow files are still
+                    # mmap-locked, so a plain rm() throws EACCES (GC.gc() alone is
+                    # not enough to release the mapping).
+                    GC.gc()
+                    safeRm(chronologer_in_path; force=true)
+                    safeRm(chronologer_out_path; force=true)
+                    safeRm(predictions_path; force=true)
+                    dir, filename = splitdir(precursors_arrow_path)
+                    raw_fragments_arrow_path = joinpath(dir, "raw_fragments.arrow")
+                    safeRm(raw_fragments_arrow_path; force=true)
+                    nothing
+                end
+                _record_stage!(timings, "Chronologer Output Processing", parse_timing)
             end
-            # Parse results and prepare for fragment prediction
-            parse_timing = @timed begin
-                iso_mod_to_mass = Dict{String, Float32}()
-                precursors_arrow_path = parse_chronologer_output(
-                    predictions_path,
-                    lib_dir,
-                    Dict{String,Int8}(),
-                    iso_mod_to_mass,
-                    params["isotope_mod_groups"],
-                    3.0f0  # rt_bin_tol for precursor sorting (matches fragment index)
-                )
-                #println("precursors_arrow_path $precursors_arrow_path")
-                # Cleanup temporary files. Use safeRm (GC + retry + rename
-                # fallback): on Windows the just-read Arrow files are still
-                # mmap-locked, so a plain rm() throws EACCES (GC.gc() alone is
-                # not enough to release the mapping).
-                GC.gc()
-                safeRm(chronologer_in_path; force=true)
-                safeRm(chronologer_out_path; force=true)
-                safeRm(predictions_path; force=true)
-                dir, filename = splitdir(precursors_arrow_path)
-                raw_fragments_arrow_path = joinpath(dir, "raw_fragments.arrow")
-                safeRm(raw_fragments_arrow_path; force=true)
-                nothing
-            end
-            timings["Chronologer Output Processing"] = parse_timing
 
             # Fragment-filter knobs. These are hardcoded for the Altimeter
             # spline path (the JSON's `library_params.max_frag_rank` etc. are
@@ -337,7 +390,17 @@ function BuildSpecLib(params_path::String)
                 )
                 nothing
             end
-            timings["Fragment Prediction"] = frag_predict_timing
+            _record_stage!(timings, "Fragment Prediction", frag_predict_timing)
+            im_columns = Pair{Symbol, AbstractVector}[]
+            if im_task !== nothing
+                im_result = nothing
+                wait_timing = @timed (im_result = fetch(im_task))
+                @user_info @sprintf("Ion mobility predicted in %.1f s alongside fragment prediction (%.1f s waited after it)",
+                                    im_result.time, wait_timing.time)
+                _record_stage!(timings, "Ion Mobility Prediction", wait_timing)
+                push!(im_columns, :ccs => im_result.value.ccs, :inv_ion_mobility => im_result.value.inv_ion_mobility)
+                im_task = nothing; im_result = nothing
+            end
 
             # Process predictions
             process_timing = @timed begin
@@ -384,68 +447,81 @@ function BuildSpecLib(params_path::String)
                     )
                 end
 
-
-
-                # Process precursor table
                 N_FRAGMENTS = length(fragments_table[:mz])
-                N_PRECURSORS = length(precursors_table[:mz])
-                N_DECOYS  = sum(precursors_table[:decoy])
-                N_TARGETS = N_PRECURSORS - N_DECOYS
-                fragments_table = nothing
-                # raw_fragments.arrow is fully consumed by parse_altimeter_fragments
-                # (process_spline_batch! decode + rebuild_prec_to_frag_index!); its
-                # mmap handle (fragments_table) is released just above. Delete it now —
-                # before the precursor DataFrame work + precursors_table.arrow write —
-                # so raw no longer coexists with fragments_table.arrow at the peak.
-                GC.gc()
-                safeRm(raw_fragments_arrow_path; force=true)
-                precursors_table = DataFrame(precursors_table)
-                rename!(precursors_table, [
-                    :accession_number => :accession_numbers,
-                    :precursor_charge => :prec_charge,
-                    :decoy => :is_decoy,
-                    :mods => :structural_mods
-                ])
-
-                # Convert types
-                precursors_table[!, :missed_cleavages] = UInt8.(precursors_table[!, :missed_cleavages])
-                precursors_table[!, :num_enzymatic_termini] = UInt8.(precursors_table[!, :num_enzymatic_termini])
-                precursors_table[!, :prec_charge] = UInt8.(precursors_table[!, :prec_charge])
-                precursors_table[!, :mz] = Float32.(precursors_table[!, :mz])
-                precursors_table[!, :irt] = Float32.(precursors_table[!, :irt])
-                for col in (:ccs, :inv_ion_mobility)   # present only when im_model was set
-                    hasproperty(precursors_table, col) &&
-                        (precursors_table[!, col] = Float32.(precursors_table[!, col]))
-                end
-                precursors_table[!, :start_idx] =
-                    [UInt32.(collect(starts)) for starts in precursors_table[!, :start_idx]]
-                precursors_table[!, :num_variable_modifications] = UInt8.(
-                    precursors_table.num_variable_modifications
-                )
-
-                # Save processed precursor table
-                @debug_l1 "  Before add_pair_indices!: $(nrow(precursors_table)) precursors"
-                @debug_l1 "  Unique pair_ids available: $(length(unique(precursors_table.pair_id)))"
-                add_pair_indices!(precursors_table)  # Add partner indices AFTER all sorting is complete
-                partner_col = precursors_table.partner_precursor_idx
-                max_partner = all(ismissing, partner_col) ? 0 : Int64(maximum(skipmissing(partner_col)))
-                @debug_l1 "  After add_pair_indices!: max partner_idx = $max_partner (table size: $(nrow(precursors_table)))"
-                @debug_l1 "  Valid indices: $(max_partner <= nrow(precursors_table) ? "✅ YES" : "❌ NO")"
-
-                # Add entrapment target indices if entrapment_pair_id column exists AND entrapment is enabled
                 entrapment_r = get(params["fasta_digest_params"], "entrapment_r", 0)
-                if hasproperty(precursors_table, :entrapment_pair_id) && entrapment_r > 0
-                    @debug_l1 "  Adding entrapment target indices..."
-                    add_entrapment_indices!(precursors_table)
-                    ent_col = precursors_table.entrapment_target_idx
-                    max_entrap_target = all(ismissing, ent_col) ? 0 : Int64(maximum(skipmissing(ent_col)))
-                    @debug_l1 "  After add_entrapment_indices!: max entrapment_target_idx = $max_entrap_target"
-                    @debug_l1 "  Entrapment indices valid: $(max_entrap_target <= nrow(precursors_table) ? "✅ YES" : "❌ NO")"
+                if streamed_precursors
+                    # Streamed build: rewrite precursors.arrow as precursors_table.arrow column by column (same
+                    # columns and types as the DataFrame step below, without loading the table as a DataFrame).
+                    fragments_table = nothing
+                    precursors_table = nothing
+                    GC.gc()
+                    safeRm(raw_fragments_arrow_path; force=true)
+                    N_PRECURSORS, N_DECOYS = finalize_precursor_table(precursors_arrow_path,
+                                                                      joinpath(lib_dir, "precursors_table.arrow");
+                                                                      entrapment_targets = entrapment_r > 0,
+                                                                      extra_columns = im_columns)
+                    im_columns = nothing
+                    N_TARGETS = N_PRECURSORS - N_DECOYS
+                else
+                    # Process precursor table
+                    N_PRECURSORS = length(precursors_table[:mz])
+                    N_DECOYS  = sum(precursors_table[:decoy])
+                    N_TARGETS = N_PRECURSORS - N_DECOYS
+                    fragments_table = nothing
+                    # raw_fragments.arrow is fully consumed by parse_altimeter_fragments
+                    # (process_spline_batch! decode + rebuild_prec_to_frag_index!); its
+                    # mmap handle (fragments_table) is released just above. Delete it now —
+                    # before the precursor DataFrame work + precursors_table.arrow write —
+                    # so raw no longer coexists with fragments_table.arrow at the peak.
+                    GC.gc()
+                    safeRm(raw_fragments_arrow_path; force=true)
+                    precursors_table = DataFrame(precursors_table)
+                    rename!(precursors_table, [
+                        :accession_number => :accession_numbers,
+                        :precursor_charge => :prec_charge,
+                        :decoy => :is_decoy,
+                        :mods => :structural_mods
+                    ])
+
+                    # Convert types
+                    precursors_table[!, :missed_cleavages] = UInt8.(precursors_table[!, :missed_cleavages])
+                    precursors_table[!, :num_enzymatic_termini] = UInt8.(precursors_table[!, :num_enzymatic_termini])
+                    precursors_table[!, :prec_charge] = UInt8.(precursors_table[!, :prec_charge])
+                    precursors_table[!, :mz] = Float32.(precursors_table[!, :mz])
+                    precursors_table[!, :irt] = Float32.(precursors_table[!, :irt])
+                    for col in (:ccs, :inv_ion_mobility)   # present only when im_model was set
+                        hasproperty(precursors_table, col) &&
+                            (precursors_table[!, col] = Float32.(precursors_table[!, col]))
+                    end
+                    precursors_table[!, :start_idx] =
+                        [UInt32.(collect(starts)) for starts in precursors_table[!, :start_idx]]
+                    precursors_table[!, :num_variable_modifications] = UInt8.(
+                        precursors_table.num_variable_modifications
+                    )
+
+                    # Save processed precursor table
+                    @debug_l1 "  Before add_pair_indices!: $(nrow(precursors_table)) precursors"
+                    @debug_l1 "  Unique pair_ids available: $(length(unique(precursors_table.pair_id)))"
+                    add_pair_indices!(precursors_table)  # Add partner indices AFTER all sorting is complete
+                    partner_col = precursors_table.partner_precursor_idx
+                    max_partner = all(ismissing, partner_col) ? 0 : Int64(maximum(skipmissing(partner_col)))
+                    @debug_l1 "  After add_pair_indices!: max partner_idx = $max_partner (table size: $(nrow(precursors_table)))"
+                    @debug_l1 "  Valid indices: $(max_partner <= nrow(precursors_table) ? "✅ YES" : "❌ NO")"
+
+                    # Add entrapment target indices if entrapment_pair_id column exists AND entrapment is enabled
+                    if hasproperty(precursors_table, :entrapment_pair_id) && entrapment_r > 0
+                        @debug_l1 "  Adding entrapment target indices..."
+                        add_entrapment_indices!(precursors_table)
+                        ent_col = precursors_table.entrapment_target_idx
+                        max_entrap_target = all(ismissing, ent_col) ? 0 : Int64(maximum(skipmissing(ent_col)))
+                        @debug_l1 "  After add_entrapment_indices!: max entrapment_target_idx = $max_entrap_target"
+                        @debug_l1 "  Entrapment indices valid: $(max_entrap_target <= nrow(precursors_table) ? "✅ YES" : "❌ NO")"
+                    end
+                    Arrow.write(
+                        joinpath(lib_dir, "precursors_table.arrow"),
+                        precursors_table
+                    )
                 end
-                Arrow.write(
-                    joinpath(lib_dir, "precursors_table.arrow"),
-                    precursors_table
-                )
 
                 GC.gc()
                 # precursors.arrow is now fully materialized into precursors_table
@@ -456,7 +532,7 @@ function BuildSpecLib(params_path::String)
                 safeRm(precursors_arrow_path; force=true)
                 nothing
             end
-            timings["Prediction Processing"] = process_timing
+            _record_stage!(timings, "Prediction Processing", process_timing)
         end
 
         # Verify required files
@@ -472,7 +548,7 @@ function BuildSpecLib(params_path::String)
             end
             nothing
         end
-        timings["File Verification"] = verify_timing
+        _record_stage!(timings, "File Verification", verify_timing)
 
         # Build final indices
         @user_info "Building final library indices..."
@@ -506,7 +582,7 @@ function BuildSpecLib(params_path::String)
 
             nothing
         end
-        timings["Index Building"] = index_timing
+        _record_stage!(timings, "Index Building", index_timing)
 
         # Apply DIA-NN-style decoy conversion if requested
         decoy_method = get(params["fasta_digest_params"], "decoy_method", "shuffle")
@@ -516,7 +592,7 @@ function BuildSpecLib(params_path::String)
                 apply_diann_decoy_style!(lib_dir)
                 nothing
             end
-            timings["DIA-NN Decoy Conversion"] = diann_timing
+            _record_stage!(timings, "DIA-NN Decoy Conversion", diann_timing)
         end
 
         # Print performance report

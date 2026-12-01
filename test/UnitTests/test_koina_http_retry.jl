@@ -16,6 +16,7 @@
 using Test
 using JSON
 using Pioneer
+using Sockets
 
 const _make_koina_http_request = Pioneer.make_koina_http_request
 const _KoinaRequestError = Pioneer.KoinaRequestError
@@ -90,4 +91,32 @@ end
     @test_throws _KoinaRequestError _make_koina_http_request("ignored", "http://mock";
                                                              max_attempts=2, retry_delay=0.0001,
                                                              poster=poster)
+end
+
+@testset "make_koina_http_request — a server that never answers times out and is retried" begin
+    # Accepts the connection and reads the request, then never responds: the stall that used to
+    # hang a library build forever. With the read timeout each attempt fails and is retried.
+    server = Sockets.listen(Sockets.localhost, 0)
+    port = Int(Sockets.getsockname(server)[2])
+    held = Sockets.TCPSocket[]
+    accepting = @async try
+        while true
+            push!(held, Sockets.accept(server))
+        end
+    catch
+    end
+    try
+        n_calls = Ref(0)
+        poster = function (url; body)
+            n_calls[] += 1
+            return Pioneer._koina_post(url; body = body, readtimeout = 1)
+        end
+        t = @elapsed @test_throws Exception _make_koina_http_request("{}", "http://127.0.0.1:$port/infer";
+                                                                     max_attempts = 2, retry_delay = 0.0001,
+                                                                     poster = poster)
+        @test n_calls[] == 2
+        @test t < 30
+    finally
+        close(server); foreach(close, held)
+    end
 end

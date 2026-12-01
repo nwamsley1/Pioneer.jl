@@ -188,30 +188,27 @@ function predict_fragments_batch(
     concurrent_koina_requests::Int,
     first_prec_idx::UInt32
 )::Tuple{DataFrame, Vector{Float32}}
-    json_batches = _bdiag!("prepare_koina_batch", @timed prepare_koina_batch(
-        model,
-        peptides_df,
-        batch_size=batch_size
-    ))
+    results = _bdiag!("koina_batch_results", @timed koina_batch_results(model, peptides_df, KOINA_URLS[model.name];
+                                                                         batch_size = batch_size,
+                                                                         concurrency = concurrent_koina_requests))
 
-    responses = _bdiag!("koina_request", @timed make_koina_batch_requests(json_batches, KOINA_URLS[model.name]; concurrency=concurrent_koina_requests))
+    batch_dfs = Vector{Any}(undef, length(results))
+    knot_vectors = [batch_result.extra_data for batch_result in results]
 
-    batch_dfs = []
-    knot_vectors = []
+    # Batches are independent: filter them on all threads, keeping batch order.
+    @sync for (i, batch_result) in enumerate(results)
+        Threads.@spawn begin
+            # Keep precursor_idx UInt32 (not Int64) — it is a precursor row index; the
+            # +1-1 cancels. Halves this per-fragment column on disk (8 B -> 4 B).
+            start_idx = first_prec_idx + UInt32((i-1) * batch_size)
 
-    for (i, response) in enumerate(responses)
-        batch_result = _bdiag!("parse_koina_batch", @timed parse_koina_batch(model, response))
-        # Keep precursor_idx UInt32 (not Int64) — it is a precursor row index; the
-        # +1-1 cancels. Halves this per-fragment column on disk (8 B -> 4 B).
-        start_idx = first_prec_idx + UInt32((i-1) * batch_size)
-
-        batch_df = batch_result.fragments
-        n_precursors_in_batch = UInt32(fld(size( batch_df , 1), batch_result.frags_per_precursor))
-        batch_df[!, :precursor_idx] = repeat(start_idx:(start_idx + n_precursors_in_batch - one(UInt32)),
-                                                inner=batch_result.frags_per_precursor)
-        _bdiag!("filter_fragments", @timed filter_fragments!(batch_df, model, filter_ctx))
-        push!(batch_dfs, batch_df)
-        push!(knot_vectors, batch_result.extra_data)  # Store knot vectors
+            batch_df = batch_result.fragments
+            n_precursors_in_batch = UInt32(fld(size( batch_df , 1), batch_result.frags_per_precursor))
+            batch_df[!, :precursor_idx] = repeat(start_idx:(start_idx + n_precursors_in_batch - one(UInt32)),
+                                                    inner=batch_result.frags_per_precursor)
+            filter_fragments!(batch_df, model, filter_ctx)
+            batch_dfs[i] = batch_df
+        end
     end
 
     fragments_df = _bdiag!("vcat_batch_dfs", @timed vcat(batch_dfs...))

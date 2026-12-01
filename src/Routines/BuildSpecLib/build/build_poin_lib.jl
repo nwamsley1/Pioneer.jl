@@ -47,13 +47,24 @@ Build and write the main and presearch fragment indexes of every partition width
 `fragment_indices.json` listing them. The fragment selection is computed once and shared by all of them
 (`select_index_fragments`); each width resolves its own local ID type. `temp_lib`'s fragments must still be in rank
 order (see `sort_detailed_fragments_by_mz!`); the selection copies what it needs, so they may be re-sorted after.
+
+Each index file is compressed and written by its own task while the next index is built (`serialize_to_jls` is
+single-threaded zlib); the files are the same bytes a sequential write produces. `after_selection`, when given, is
+called once the selection exists and may return a `Task` (e.g. sorting and writing the detailed fragments), which is
+waited on with the index writes before returning.
 """
 function write_fragment_indexes(spec_lib_path::AbstractString, temp_lib, widths, id_type_request::AbstractString;
                                 frag_bin_tol_ppm::Float32, frag_bin_tol_mda::Float32 = 2.0f0, rt_bin_tol::Float32,
                                 y_start_index::UInt8 = UInt8(4), b_start_index::UInt8 = UInt8(3),
-                                include_p_index::Bool = false, keep_entries = Dict{String, Any}[])
+                                include_p_index::Bool = false, keep_entries = Dict{String, Any}[],
+                                after_selection = nothing)
     sel = select_index_fragments(temp_lib; y_start_index = y_start_index, b_start_index = b_start_index,
                                  include_p_index = include_p_index)
+    writes = Task[]
+    if after_selection !== nothing
+        t = after_selection()
+        t isa Task && push!(writes, t)
+    end
     entries = Dict{String, Any}[keep_entries...]
     for (j, w) in enumerate(widths)
         first = j == 1 && isempty(keep_entries)   # the library's first index takes the historical names
@@ -63,11 +74,13 @@ function write_fragment_indexes(spec_lib_path::AbstractString, temp_lib, widths,
             index = build_partitioned_index_from_selection(sel; partition_width = Float32(w),
                 frag_bin_tol_ppm = frag_bin_tol_ppm, frag_bin_tol_mda = frag_bin_tol_mda, rt_bin_tol = rt_tol,
                 id_type = id_type)
-            serialize_to_jls(joinpath(spec_lib_path, file), index)
+            path = joinpath(spec_lib_path, file)
+            push!(writes, Threads.@spawn serialize_to_jls(path, index))
         end
         push!(entries, Dict{String, Any}("partition_width_da" => w, "local_id_type" => string(id_type),
                                          "main" => main_file, "presearch" => presearch_file))
     end
+    foreach(fetch, writes)   # rethrows a failed write
     sort!(entries, by = e -> Float64(e["partition_width_da"]))
     write(joinpath(spec_lib_path, FRAGMENT_INDEX_DESCRIPTOR),
           JSON.json(Dict{String, Any}("format_version" => 1, "indexes" => entries), 2))
@@ -151,6 +164,21 @@ function resolve_and_record_local_id_type(temp_lib, requested::AbstractString, p
         write(cfg_path, JSON.json(cfg, 2))
     end
     return id_type
+end
+
+"""
+    _spawn_write_detailed_frags(spec_lib_path, detailed_frags, pid_to_fid) -> Task
+
+Sort `detailed_frags` by m/z within each precursor and write detailed_fragments.jls and
+precursor_to_fragment_indices.jls, in a task. Called once the fragment-index selection has copied what it needs (the
+index is built from rank order; see `sort_detailed_fragments_by_mz!`).
+"""
+function _spawn_write_detailed_frags(spec_lib_path::AbstractString, detailed_frags, pid_to_fid)
+    return Threads.@spawn begin
+        sort_detailed_fragments_by_mz!(detailed_frags, pid_to_fid)
+        serialize_to_jls(joinpath(spec_lib_path, "detailed_fragments.jls"), detailed_frags)
+        serialize_to_jls(joinpath(spec_lib_path, "precursor_to_fragment_indices.jls"), pid_to_fid)
+    end
 end
 
 """
@@ -373,22 +401,12 @@ function buildPionLib(spec_lib_path::String,
     temp_proteins = SetProteins(Arrow.Table(joinpath(spec_lib_path, "proteins_table.arrow")))
     empty_pfi = LocalPartitionedFragmentIndex{Float32}(LocalPartition{Float32}[], Tuple{Float32,Float32}[], 0)
     temp_lib = SplineFragmentIndexLibrary(empty_pfi, empty_pfi, temp_precursors, temp_proteins, temp_lookup, OutputSchemaPolicy())
+    # Once the index-fragment selection is taken, detailed_frags are sorted by m/z within each precursor (run_fused!
+    # pre-condition) and written while the indexes are built.
     write_fragment_indexes(spec_lib_path, temp_lib, index_widths, id_type_request;
         frag_bin_tol_ppm=frag_bin_tol_ppm, frag_bin_tol_mda=frag_bin_tol_mda, rt_bin_tol=rt_bin_tol_ppm,
-        y_start_index=y_start_index, b_start_index=b_start_index, include_p_index=include_p_index)
-
-    # Sort detailed_frags by m/z within each precursor (run_fused! pre-condition).
-    sort_detailed_fragments_by_mz!(detailed_frags, pid_to_fid)
-
-    serialize_to_jls(
-        joinpath(spec_lib_path, "detailed_fragments.jls"),
-        detailed_frags
-    )
-
-    serialize_to_jls(
-        joinpath(spec_lib_path, "precursor_to_fragment_indices.jls"),
-        pid_to_fid
-    )
+        y_start_index=y_start_index, b_start_index=b_start_index, include_p_index=include_p_index,
+        after_selection = () -> _spawn_write_detailed_frags(spec_lib_path, detailed_frags, pid_to_fid))
 
     # Arrow tables can keep Windows file handles alive until GC runs.
     # Release references before BuildSpecLib removes the intermediate Arrow files.
@@ -455,12 +473,8 @@ function buildPionLib(spec_lib_path::String,
     temp_lib = FragmentIndexLibrary(empty_pfi, empty_pfi, temp_precursors, temp_proteins, temp_lookup, OutputSchemaPolicy())
     write_fragment_indexes(spec_lib_path, temp_lib, index_widths, id_type_request;
         frag_bin_tol_ppm=frag_bin_tol_ppm, frag_bin_tol_mda=frag_bin_tol_mda, rt_bin_tol=rt_bin_tol_ppm,
-        y_start_index=y_start_index, b_start_index=b_start_index, include_p_index=include_p_index)
-
-    sort_detailed_fragments_by_mz!(detailed_frags, pid_to_fid)
-
-    serialize_to_jls(joinpath(spec_lib_path, "detailed_fragments.jls"), detailed_frags)
-    serialize_to_jls(joinpath(spec_lib_path, "precursor_to_fragment_indices.jls"), pid_to_fid)
+        y_start_index=y_start_index, b_start_index=b_start_index, include_p_index=include_p_index,
+        after_selection = () -> _spawn_write_detailed_frags(spec_lib_path, detailed_frags, pid_to_fid))
 
     detailed_frags = nothing
     pid_to_fid = nothing

@@ -110,7 +110,8 @@ julia = "1.12.5"
 
 [extras]
 CodecZstd = "6b39b394-51ab-5f42-8807-6242bab2b4c2"
+Sockets = "6462fe0b-24de-5631-8697-dd941f90decc"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["CodecZstd", "Test"]
+test = ["CodecZstd", "Sockets", "Test"]
