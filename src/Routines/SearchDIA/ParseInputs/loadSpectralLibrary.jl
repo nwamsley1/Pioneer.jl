@@ -183,7 +183,7 @@ function loadSpectralLibrary(SPEC_LIB_DIR::String,
     # presearch index is read now (parameter tuning runs first, and it fixes the index type); the main
     # index is read on first use. Asking for one index releases the other, and SearchDIA releases the
     # main index after Main Search (LazyFragmentIndex).
-    presearch = fetch(presearch_task)
+    presearch = packed(fetch(presearch_task))   # a library built before the packed bin layout is converted
     P = typeof(presearch)
     presearch_partitioned_index = LazyFragmentIndex{P}(presearch_path, presearch, ReentrantLock())
     partitioned_index = LazyFragmentIndex{P}(joinpath(SPEC_LIB_DIR, fragment_index.main))

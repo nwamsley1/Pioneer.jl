@@ -4,8 +4,8 @@
 # Washington University non-commercial research license.
 # See the LICENSE file in the project root for full terms.
 
-using Pioneer: SoAFragBins, LocalFragment, Counter, LocalPartition,
-    LocalPartitionedFragmentIndex, FragIndexBin, MassErrorModel,
+using Pioneer: SoAFragBins, LocalFragment, Counter, PackedFragBin, PackedFragBins, PackedPartition,
+    PackedFragmentIndex, packed, FragIndexBin, MassErrorModel,
     HINT_LINEAR_THRESHOLD, MAX_LOCAL_PRECS,
     getFragBins, getRTBins, getFragments, getSkipHints,
     getPartitions, getPartition, getNPartitions, get_partition_range,
@@ -65,7 +65,7 @@ end
 
 """Build skip hints for SoA frag bins."""
 function make_soa_hints(soa::SoAFragBins{Float32}, rt_bins::Vector{FragIndexBin{Float32}})
-    n = length(soa)
+    n = length(soa.lows)
     hints = ones(UInt16, n)
     lows = soa.lows
 
@@ -104,7 +104,7 @@ function make_soa_hints(soa::SoAFragBins{Float32}, rt_bins::Vector{FragIndexBin{
     return hints
 end
 
-"""Build a synthetic LocalPartition with uniform SoA bins."""
+"""Build a synthetic PackedPartition with uniform bins."""
 function make_test_partition(;
         n_frag_bins::Int, start_mz::Float32, bin_width::Float32,
         frags_per_bin::Int, n_precs::Int,
@@ -126,7 +126,7 @@ function make_test_partition(;
     hints = make_soa_hints(soa, rt_bins)
     l2g = UInt32.(1:n_precs)
 
-    return LocalPartition{Float32}(soa, rt_bins, fragments, l2g, UInt16(n_precs), hints)
+    return PackedPartition{Float32}(packed(soa, length(fragments)), rt_bins, fragments, l2g, UInt16(n_precs), hints)
 end
 
 """Brute-force reference: score all matching bins by linear scan."""
@@ -157,8 +157,8 @@ function brute_force_partition_windows!(counter, partition, irt_low, irt_high,
             @fastmath _, low, high = Pioneer.getCorrectedMzAndBounds(
                 model, masses[peak_i]::Float32, intensity)
             for bin_i in getSubBinRange(rt_bin)
-                bins.highs[bin_i] >= low && bins.lows[bin_i] <= high || continue
-                for frag_i in bins.first_bins[bin_i]:bins.last_bins[bin_i]
+                bins.highs[bin_i] >= low && bins.bins[bin_i].low <= high || continue
+                for frag_i in bins.bins[bin_i].first_frag:(bins.bins[bin_i + 1].first_frag - 1)
                     fragment = fragments[frag_i]
                     Pioneer.or!(counter, getPrecID(fragment), getScore(fragment))
                 end
@@ -194,7 +194,7 @@ function make_window_reuse_partition()
     end
     append!(highs, fill(Inf32, 7))
     bins = SoAFragBins{Float32}(lows, highs, first_bins, last_bins)
-    return LocalPartition{Float32}(bins, rt_bins, fragments, UInt32.(101:116),
+    return PackedPartition{Float32}(packed(bins, length(fragments)), rt_bins, fragments, UInt32.(101:116),
         UInt16(16), make_soa_hints(bins, rt_bins))
 end
 
@@ -262,11 +262,20 @@ end
         @test getPrecID(lf) == UInt16(42)
         @test getScore(lf) == UInt8(7)
 
-        # SoAFragBins
+        # PackedFragBins, from the legacy four-array layout
         soa = SoAFragBins{Float32}([1.0f0, 2.0f0], [1.5f0, 2.5f0], [UInt32(1), UInt32(2)], [UInt32(1), UInt32(3)])
-        @test length(soa) == 2
-        @test !isempty(soa)
-        @test isempty(SoAFragBins{Float32}(Float32[], Float32[], UInt32[], UInt32[]))
+        pb = packed(soa, 3)
+        @test length(pb) == 2
+        @test !isempty(pb)
+        @test pb.highs === soa.highs
+        @test pb.bins == [PackedFragBin{Float32}(1.0f0, UInt32(1)), PackedFragBin{Float32}(2.0f0, UInt32(2)),
+                          PackedFragBin{Float32}(Inf32, UInt32(4))]      # sentinel closes the last bin
+        @test isempty(PackedFragBins{Float32}()) && length(PackedFragBins{Float32}()) == 0
+        @test isempty(packed(SoAFragBins{Float32}(Float32[], Float32[], UInt32[], UInt32[]), 0))
+        # bins that leave a gap, overlap, or stop short of the last fragment cannot be packed
+        gap = SoAFragBins{Float32}([1.0f0, 2.0f0], [1.5f0, 2.5f0], [UInt32(1), UInt32(3)], [UInt32(1), UInt32(3)])
+        @test_throws ErrorException packed(gap, 3)
+        @test_throws ErrorException packed(soa, 4)
 
         # Counter
         lc = Counter(UInt16, UInt8, 100)
@@ -278,12 +287,12 @@ end
         @test lc.counts[5] == UInt8(7)
         @test lc.size == 2  # no new encounter
 
-        # LocalPartition
+        # PackedPartition
         soa2, frags = make_soa_frag_bins(n_bins=5, start_mz=100.0f0, bin_width=1.0f0,
                                           frags_per_bin=2, n_precs=3)
         rt = [FragIndexBin{Float32}(0.0f0, 10.0f0, UInt32(1), UInt32(5))]
         hints = ones(UInt16, 5)
-        lp = LocalPartition{Float32}(soa2, rt, frags, UInt32[1,2,3], UInt16(3), hints)
+        lp = PackedPartition{Float32}(packed(soa2, length(frags)), rt, frags, UInt32[1,2,3], UInt16(3), hints)
         @test length(getFragBins(lp)) == 5
         @test length(getRTBins(lp)) == 1
         @test length(getFragments(lp)) == 10
@@ -362,7 +371,7 @@ end
             # Hinted search
             lc_hnt = Counter(UInt16, UInt8, 21)
             lb, ub = queryFragmentHinted!(lc_hnt, max_idx, lb, ub,
-                soa, frags, frag_mz_min, frag_mz_max, hints, prev_mz, HINT_LINEAR_THRESHOLD)
+                packed(soa, length(frags)), frags, frag_mz_min, frag_mz_max, hints, prev_mz, HINT_LINEAR_THRESHOLD)
             hnt_scores = extract_local_scores(lc_hnt)
 
             @test ref_scores == hnt_scores
@@ -384,7 +393,7 @@ end
 
         lc_hnt = Counter(UInt16, UInt8, 21)
         queryFragmentHinted!(lc_hnt, max_idx, UInt32(1), UInt32(1),
-            soa, frags, frag_mz_min, frag_mz_max, hints, 0.0f0, HINT_LINEAR_THRESHOLD)
+            packed(soa, length(frags)), frags, frag_mz_min, frag_mz_max, hints, 0.0f0, HINT_LINEAR_THRESHOLD)
         hnt = extract_local_scores(lc_hnt)
 
         @test ref == hnt
@@ -399,7 +408,7 @@ end
 
         lc = Counter(UInt16, UInt8, 6)
         queryFragmentHinted!(lc, max_idx, UInt32(1), UInt32(1),
-            soa, frags, 500.0f0, 501.0f0, hints, 90.0f0, HINT_LINEAR_THRESHOLD)
+            packed(soa, length(frags)), frags, 500.0f0, 501.0f0, hints, 90.0f0, HINT_LINEAR_THRESHOLD)
         @test isempty(extract_local_scores(lc))
     end
 
@@ -428,7 +437,7 @@ end
             for peak in peaks
                 lc = Counter(UInt16, UInt8, 16)
                 lb, ub = queryFragmentHinted!(lc, max_idx, lb, ub,
-                    soa, frags, peak - tol, peak + tol,
+                    packed(soa, length(frags)), frags, peak - tol, peak + tol,
                     hints, prev_mz, threshold)
                 @test extract_local_scores(lc) == ref_all[peak]
                 prev_mz = peak - tol
@@ -529,7 +538,7 @@ end
             @test counter.counts[16] == UInt8(0x7e)
 
             # A zero-width observed window on either fragment-bin boundary matches.
-            for edges in (getFragBins(partition).lows, getFragBins(partition).highs)
+            for edges in ([b.low for b in getFragBins(partition).bins], getFragBins(partition).highs)
                 boundary_masses = Union{Missing, Float32}[edges[1:5]...]
                 reference = Counter(UInt16, UInt8, 17)
                 counter = Counter(UInt16, UInt8, 17)
@@ -573,10 +582,10 @@ end
         end
 
         @testset "Lazy windows for empty, disjoint and filtered scans" begin
-            empty_partition = LocalPartition{Float32}(
-                SoAFragBins{Float32}(Float32[], Float32[], UInt32[], UInt32[]),
+            empty_partition = PackedPartition{Float32}(
+                PackedFragBins{Float32}(),
                 FragIndexBin{Float32}[], LocalFragment[], UInt32[], UInt16(0), UInt16[])
-            no_rt_partition = LocalPartition{Float32}(getFragBins(partition),
+            no_rt_partition = PackedPartition{Float32}(getFragBins(partition),
                 FragIndexBin{Float32}[], getFragments(partition), UInt32.(101:116),
                 UInt16(16), getSkipHints(partition))
             unreadable = Union{Missing, Float32}[missing]
@@ -622,11 +631,11 @@ end
             (105.0f0, 110.0f0),
             (110.0f0, 115.0f0),
         ]
-        parts = [LocalPartition{Float32}(
-            SoAFragBins{Float32}(Float32[], Float32[], UInt32[], UInt32[]),
+        parts = [PackedPartition{Float32}(
+            PackedFragBins{Float32}(),
             FragIndexBin{Float32}[], LocalFragment[], UInt32[], UInt16(0), UInt16[])
             for _ in 1:3]
-        pfi = LocalPartitionedFragmentIndex{Float32}(parts, bounds, 3)
+        pfi = PackedFragmentIndex{Float32}(parts, bounds, 3)
 
         # Query that spans partitions 1-2
         f, l = get_partition_range(pfi, 103.0f0, 108.0f0)
@@ -671,7 +680,7 @@ end
 
             lc_hnt = Counter(UInt16, UInt8, 51)
             lb, ub = queryFragmentHinted!(lc_hnt, max_idx, lb, ub,
-                soa, frags, frag_mz_min, frag_mz_max, hints, prev_mz, HINT_LINEAR_THRESHOLD)
+                packed(soa, length(frags)), frags, frag_mz_min, frag_mz_max, hints, prev_mz, HINT_LINEAR_THRESHOLD)
             hnt = extract_local_scores(lc_hnt)
 
             @test ref == hnt

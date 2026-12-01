@@ -127,11 +127,11 @@ end
         y_start_index=UInt8(4), b_start_index=UInt8(3),
         include_p_index=false, id_type=UInt16)
 
-Build a LocalPartitionedFragmentIndex from scratch using the spectral library's
+Build a PackedFragmentIndex from scratch using the spectral library's
 DetailedFrag data. Each partition gets its own independently-constructed index
 with LocalFragment entries (UInt16 local_id + UInt8 score = 4 bytes).
 
-`id_type = UInt32` builds a `LocalPartitionedFragmentIndex32` instead (`LocalFragment32`, 8 bytes): partitions are
+`id_type = UInt32` builds a `PackedFragmentIndex32` instead (`LocalFragment32`, 8 bytes): partitions are
 then never split, so they keep the nominal `partition_width`.
 
 Per-fragment score is a bitmask `1 << (rank-1)`, capped at 8 ranks (UInt8).
@@ -219,7 +219,7 @@ function build_partitioned_index_from_selection(
     end
 
     # ── Steps 3-4, per partition in parallel: the partition's SimpleFrags with local IDs (precursors in
-    # partition order, each precursor's fragments in rank order), then its LocalPartition ──────────────
+    # partition order, each precursor's fragments in rank order), then its PackedPartition ─────────────
     PT = local_partition_type(id_type){Float32}
     partitions = Vector{PT}(undef, n_partitions)
     Threads.@threads :dynamic for k in 1:n_partitions
@@ -237,7 +237,7 @@ function build_partitioned_index_from_selection(
 
         if isempty(frags_k)
             partitions[k] = PT(
-                SoAFragBins{Float32}(Float32[], Float32[], UInt32[], UInt32[]),
+                PackedFragBins{Float32}(),
                 FragIndexBin{Float32}[],
                 local_fragment_type(id_type)[],
                 l2g,
@@ -274,8 +274,8 @@ function build_partitioned_index_from_selection(
 end
 
 """
-Build a LocalPartition from SimpleFrags whose prec_id field already contains
-local IDs (stored as UInt32). Produces LocalFragment entries (LocalPartition32 /
+Build a PackedPartition from SimpleFrags whose prec_id field already contains
+local IDs (stored as UInt32). Produces LocalFragment entries (PackedPartition32 /
 LocalFragment32 when `n_local` is a UInt32).
 """
 function _build_local_partition(
@@ -343,7 +343,7 @@ function _build_local_partition(
     skip_hints = _compute_skip_hints(soa, rb_final)
 
     return local_partition_type(I){Float32}(
-        soa,
+        packed(soa, n),    # also checks the bins are contiguous, which the packed layout relies on
         rb_final,
         local_fragments,
         local_to_global,
@@ -427,9 +427,9 @@ function _compute_skip_hints(
     frag_bins::SoAFragBins{Float32},
     rt_bins::Vector{FragIndexBin{Float32}},
 )
-    n_fb = length(frag_bins)
-    hints = ones(UInt16, n_fb)
     lows = frag_bins.lows
+    n_fb = length(lows)
+    hints = ones(UInt16, n_fb)
 
     for rt_bin in rt_bins
         range = getSubBinRange(rt_bin)

@@ -34,8 +34,8 @@ function _lib_content_fingerprint(lib::AbstractString)
         idx = Pioneer.deserialize_from_jls(joinpath(lib, f))
         for p in idx.partitions
             s = p.fragment_bins
-            h = hash(s.lows, h); h = hash(s.highs, h)
-            h = hash(s.first_bins, h); h = hash(s.last_bins, h)
+            h = hash(s.highs, h)
+            h = hash([b.low for b in s.bins], h); h = hash([b.first_frag for b in s.bins], h)
             h = hash(getfield.(p.fragments, 1), h)   # prec local id
             h = hash(getfield.(p.fragments, 2), h)   # score
             for fi in 1:4                            # FragIndexBin: lb, ub, first_bin, last_bin
@@ -132,8 +132,8 @@ end
         for f in ("partitioned_fragment_index.jls", "presearch_partitioned_fragment_index.jls")
             i16 = Pioneer.deserialize_from_jls(joinpath(lib16, f))
             i32 = Pioneer.deserialize_from_jls(joinpath(lib32, f))
-            @test i16 isa Pioneer.LocalPartitionedFragmentIndex{Float32}
-            @test i32 isa Pioneer.LocalPartitionedFragmentIndex32{Float32}
+            @test i16 isa Pioneer.PackedFragmentIndex{Float32}
+            @test i32 isa Pioneer.PackedFragmentIndex32{Float32}
             @test eltype(i32.partitions[1].fragments) === Pioneer.LocalFragment32
             @test _index_prec_scores(i16) == _index_prec_scores(i32)   # same fragments and rank bits per precursor
             # 10 Da partitions: every partition spans < 10 Da of precursor m/z
@@ -146,6 +146,7 @@ end
         # historical names. Both hold the same fragments and rank bits per precursor.
         desc = Pioneer.JSON.parsefile(joinpath(lib16, Pioneer.FRAGMENT_INDEX_DESCRIPTOR))
         @test desc["format_version"] == 1
+        @test all(e -> e["bin_layout"] == "packed", desc["indexes"])
         @test [e["partition_width_da"] for e in desc["indexes"]] == [5.0, 10.0]
         @test desc["indexes"][1]["main"] == "partitioned_fragment_index.jls"
         @test desc["indexes"][2]["main"] == "partitioned_fragment_index_w10.jls"
@@ -201,7 +202,7 @@ end
                 u, v = getfield(p, f), getfield(q, f)
                 if f === :fragments
                     [(g.local_id, g.score) for g in u] == [(g.local_id, g.score) for g in v] || return false
-                elseif u isa Pioneer.SoAFragBins
+                elseif u isa Pioneer.PackedFragBins
                     all(getfield(u, g) == getfield(v, g) for g in fieldnames(typeof(u))) || return false
                 else
                     u == v || return false

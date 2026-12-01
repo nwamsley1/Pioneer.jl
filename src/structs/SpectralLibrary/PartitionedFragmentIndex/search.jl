@@ -98,7 +98,7 @@ end
                           frag_bins, fragments, frag_mz_min, frag_mz_max,
                           hints, prev_mz, linear_threshold)
 
-5-Da direct hint search with advancing lb, SoA layout + SIMD linear scan.
+5-Da direct hint search with advancing lb, SIMD linear scan over `highs`.
 
 Algorithm:
 1. Hint-based lb advancement (provably safe within 5 Da).
@@ -112,7 +112,7 @@ Algorithm:
         frag_bin_max_idx::UInt32,
         lower_bound_guess::UInt32,
         upper_bound_guess::UInt32,
-        frag_bins::SoAFragBins{T},
+        frag_bins::PackedFragBins{T},
         fragments::AbstractVector,
         frag_mz_min::Float32,
         frag_mz_max::Float32,
@@ -120,10 +120,8 @@ Algorithm:
         prev_mz::Float32,
         linear_threshold::UInt32) where {T<:AbstractFloat}
 
-    fb_lows = frag_bins.lows
     fb_highs = frag_bins.highs
-    fb_first = frag_bins.first_bins
-    fb_last = frag_bins.last_bins
+    fb_bins = frag_bins.bins
 
     # ── Lower bound: previous first_match (always safe, peaks sorted by m/z) ──
     new_lb = lower_bound_guess
@@ -131,7 +129,7 @@ Algorithm:
     # ── Hint-based UB guess (safe: exponential doubling corrects if too low) ──
     est_step = one(UInt32)
     if prev_mz > 0.0f0 && lower_bound_guess <= frag_bin_max_idx
-        delta_mz = frag_mz_min - @inbounds fb_lows[lower_bound_guess]
+        delta_mz = frag_mz_min - @inbounds fb_bins[lower_bound_guess].low
         if delta_mz > 0.0f0
             hint = @inbounds hints[lower_bound_guess]
             est_step = max(one(UInt32), unsafe_trunc(UInt32, Float32(hint) * (delta_mz / 5.0f0)))
@@ -167,7 +165,8 @@ Algorithm:
     # ── Score matching bins ──────────────────────────────────────────
     @inbounds @fastmath begin
         while frag_bin_idx <= frag_bin_max_idx
-            if fb_lows[frag_bin_idx] > frag_mz_max
+            bin = fb_bins[frag_bin_idx]
+            if bin.low > frag_mz_max
                 break
             else
                 if frag_bin_max_idx === frag_bin_idx
@@ -175,7 +174,8 @@ Algorithm:
                         break
                     end
                 end
-                frag_id_range = fb_first[frag_bin_idx]:fb_last[frag_bin_idx]
+                # the next bin (or the sentinel after the last one) starts where this one ends
+                frag_id_range = bin.first_frag:(fb_bins[frag_bin_idx + one(UInt32)].first_frag - one(UInt32))
                 searchFragmentBinUnconditional!(counter, fragments, frag_id_range)
                 frag_bin_idx += one(UInt32)
             end

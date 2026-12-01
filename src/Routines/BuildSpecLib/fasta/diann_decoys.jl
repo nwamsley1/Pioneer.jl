@@ -278,7 +278,7 @@ function apply_diann_decoy_style!(lib_path::String)
     # Rebuild partitioned fragment indexes
     temp_precursors = SetPrecursors(Arrow.Table(joinpath(lib_path, "precursors_table.arrow")))
     temp_proteins = SetProteins(Arrow.Table(joinpath(lib_path, "proteins_table.arrow")))
-    empty_pfi = LocalPartitionedFragmentIndex{Float32}(LocalPartition{Float32}[], Tuple{Float32,Float32}[], 0)
+    empty_pfi = PackedFragmentIndex{Float32}(PackedPartition{Float32}[], Tuple{Float32,Float32}[], 0)
     if F <: SplineCompactFrag || F <: SplineDetailedFrag
         spl_knots = if isfile(joinpath(lib_path, "spline_knots.jls"))
             deserialize_from_jls(joinpath(lib_path, "spline_knots.jls"))

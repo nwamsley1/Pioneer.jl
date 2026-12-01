@@ -66,7 +66,8 @@ function write_fragment_indexes(spec_lib_path::AbstractString, temp_lib, widths,
             serialize_to_jls(joinpath(spec_lib_path, file), index)
         end
         push!(entries, Dict{String, Any}("partition_width_da" => w, "local_id_type" => string(id_type),
-                                         "main" => main_file, "presearch" => presearch_file))
+                                         "main" => main_file, "presearch" => presearch_file,
+                                         "bin_layout" => "packed"))   # absent: legacy four-array bins
     end
     sort!(entries, by = e -> Float64(e["partition_width_da"]))
     write(joinpath(spec_lib_path, FRAGMENT_INDEX_DESCRIPTOR),
@@ -109,7 +110,7 @@ function add_fragment_indexes!(lib_path::AbstractString)
     end
     precursors = SetPrecursors(Arrow.Table(joinpath(lib_path, "precursors_table.arrow")))
     proteins = SetProteins(Arrow.Table(joinpath(lib_path, "proteins_table.arrow")))
-    empty_pfi = LocalPartitionedFragmentIndex{Float32}(LocalPartition{Float32}[], Tuple{Float32,Float32}[], 0)
+    empty_pfi = PackedFragmentIndex{Float32}(PackedPartition{Float32}[], Tuple{Float32,Float32}[], 0)
     temp_lib = if eltype(frags) <: SplineCompactFrag || eltype(frags) <: SplineDetailedFrag
         knots = deserialize_from_jls(joinpath(lib_path, "spline_knots.jls"))
         SplineFragmentIndexLibrary(empty_pfi, empty_pfi, precursors, proteins,
@@ -371,7 +372,7 @@ function buildPionLib(spec_lib_path::String,
     end
     temp_lookup = SplineFragmentLookup(detailed_frags, pid_to_fid, Tuple(spl_knots))
     temp_proteins = SetProteins(Arrow.Table(joinpath(spec_lib_path, "proteins_table.arrow")))
-    empty_pfi = LocalPartitionedFragmentIndex{Float32}(LocalPartition{Float32}[], Tuple{Float32,Float32}[], 0)
+    empty_pfi = PackedFragmentIndex{Float32}(PackedPartition{Float32}[], Tuple{Float32,Float32}[], 0)
     temp_lib = SplineFragmentIndexLibrary(empty_pfi, empty_pfi, temp_precursors, temp_proteins, temp_lookup, OutputSchemaPolicy())
     write_fragment_indexes(spec_lib_path, temp_lib, index_widths, id_type_request;
         frag_bin_tol_ppm=frag_bin_tol_ppm, frag_bin_tol_mda=frag_bin_tol_mda, rt_bin_tol=rt_bin_tol_ppm,
@@ -451,7 +452,7 @@ function buildPionLib(spec_lib_path::String,
     temp_precursors = SetPrecursors(precursors_arrow)
     temp_lookup = StandardFragmentLookup(detailed_frags, pid_to_fid)
     temp_proteins = SetProteins(Arrow.Table(joinpath(spec_lib_path, "proteins_table.arrow")))
-    empty_pfi = LocalPartitionedFragmentIndex{Float32}(LocalPartition{Float32}[], Tuple{Float32,Float32}[], 0)
+    empty_pfi = PackedFragmentIndex{Float32}(PackedPartition{Float32}[], Tuple{Float32,Float32}[], 0)
     temp_lib = FragmentIndexLibrary(empty_pfi, empty_pfi, temp_precursors, temp_proteins, temp_lookup, OutputSchemaPolicy())
     write_fragment_indexes(spec_lib_path, temp_lib, index_widths, id_type_request;
         frag_bin_tol_ppm=frag_bin_tol_ppm, frag_bin_tol_mda=frag_bin_tol_mda, rt_bin_tol=rt_bin_tol_ppm,
@@ -971,7 +972,7 @@ function buildFragmentIndex!(
     rt_bins = Vector{FragIndexBin{T}}(undef, length(frag_ions))
     frag_bins = Vector{FragIndexBin{T}}(undef, length(frag_ions))
     #println("building fragment index...")
-    # Legacy Arrow-based index (not used at search time — LocalPartitionedFragmentIndex
+    # Legacy Arrow-based index (not used at search time — PackedFragmentIndex
     # from .jls files is used instead). Use fallback ppm if mDa mode is active.
     legacy_ppm = frag_bin_tol_ppm > 0 ? frag_bin_tol_ppm : 2.5f0
     frag_bin_idx, rt_bin_idx = buildFragIndex!(index_fragments,

@@ -80,7 +80,7 @@ function get_fragment_index!(lazy::LazyFragmentIndex{P})::P where {P}
     idx === nothing || return idx
     lock(lazy.lock) do
         if lazy.index === nothing
-            lazy.index = deserialize_from_jls(lazy.path)::P
+            lazy.index = packed(deserialize_from_jls(lazy.path))::P
         end
         lazy.index
     end

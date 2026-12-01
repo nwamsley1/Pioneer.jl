@@ -5,7 +5,8 @@
 # See the LICENSE file in the project root for full terms.
 
 using Pioneer: SoAFragBins, LocalFragment, LocalFragment32, Counter, LocalPartition, LocalPartition32,
-    LocalPartitionedFragmentIndex, LocalPartitionedFragmentIndex32, FragIndexBin, MassErrorModel,
+    LocalPartitionedFragmentIndex, LocalPartitionedFragmentIndex32, PackedFragBins, PackedPartition, PackedPartition32,
+    PackedFragmentIndex, PackedFragmentIndex32, packed, FragIndexBin, MassErrorModel,
     AbstractLocalPartition, AbstractLocalPartitionedFragmentIndex, MAX_LOCAL_PRECS,
     local_id_type, max_local_precs, local_fragment_type, local_partition_type, local_index_type,
     getFragBins, getRTBins, getFragments, getSkipHints, getPartitions, getPartition, getNPartitions,
@@ -46,14 +47,16 @@ end
         @test getPrecID(f) === UInt32(70_000) && getScore(f) === UInt8(5)
         @test local_id_type(LocalFragment) === UInt16 && local_id_type(LocalFragment32) === UInt32
         @test local_fragment_type(UInt16) === LocalFragment && local_fragment_type(UInt32) === LocalFragment32
-        @test local_partition_type(UInt16) === LocalPartition && local_partition_type(UInt32) === LocalPartition32
-        @test local_index_type(UInt16) === LocalPartitionedFragmentIndex && local_index_type(UInt32) === LocalPartitionedFragmentIndex32
+        @test local_partition_type(UInt16) === PackedPartition && local_partition_type(UInt32) === PackedPartition32
+        @test local_index_type(UInt16) === PackedFragmentIndex && local_index_type(UInt32) === PackedFragmentIndex32
         @test max_local_precs(UInt16) == MAX_LOCAL_PRECS == 65535
         @test max_local_precs(UInt32) > 4_000_000_000
-        @test LocalPartition{Float32} <: AbstractLocalPartition{Float32} && LocalPartition32{Float32} <: AbstractLocalPartition{Float32}
-        @test LocalPartitionedFragmentIndex32{Float32} <: AbstractLocalPartitionedFragmentIndex{Float32}
-        @test local_id_type(LocalPartitionedFragmentIndex{Float32}(LocalPartition{Float32}[], Tuple{Float32, Float32}[], 0)) === UInt16
-        @test local_id_type(LocalPartitionedFragmentIndex32{Float32}(LocalPartition32{Float32}[], Tuple{Float32, Float32}[], 0)) === UInt32
+        @test PackedPartition{Float32} <: AbstractLocalPartition{Float32} && PackedPartition32{Float32} <: AbstractLocalPartition{Float32}
+        @test PackedFragmentIndex32{Float32} <: AbstractLocalPartitionedFragmentIndex{Float32}
+        @test local_id_type(PackedFragmentIndex{Float32}(PackedPartition{Float32}[], Tuple{Float32, Float32}[], 0)) === UInt16
+        @test local_id_type(PackedFragmentIndex32{Float32}(PackedPartition32{Float32}[], Tuple{Float32, Float32}[], 0)) === UInt32
+        # the legacy types are read-only shims: the search cannot be handed one
+        @test !(LocalPartition{Float32} <: AbstractLocalPartition) && !(LocalPartitionedFragmentIndex32{Float32} <: AbstractLocalPartitionedFragmentIndex)
     end
 
     @testset "UInt16 and UInt32 partitions score identically" begin
@@ -62,10 +65,10 @@ end
         l2g = UInt32.(1001:1000 + n)                 # non-trivial local -> global map
         p16 = _build_local_partition(copy(frags), l2g, UInt16(n), 0.0f0, 2.0f0, 3.0f0)
         p32 = _build_local_partition(copy(frags), l2g, UInt32(n), 0.0f0, 2.0f0, 3.0f0)
-        @test p16 isa LocalPartition{Float32} && p32 isa LocalPartition32{Float32}
+        @test p16 isa PackedPartition{Float32} && p32 isa PackedPartition32{Float32}
         @test eltype(getFragments(p32)) === LocalFragment32 && p32.n_local_precs === UInt32(n)
         # identical layout: bins, RT bins, hints, and fragment (id, score) sequence
-        @test getFragBins(p16).lows == getFragBins(p32).lows && getFragBins(p16).highs == getFragBins(p32).highs
+        @test getFragBins(p16).bins == getFragBins(p32).bins && getFragBins(p16).highs == getFragBins(p32).highs
         @test getRTBins(p16) == getRTBins(p32) && getSkipHints(p16) == getSkipHints(p32)
         @test [Int(getPrecID(f)) for f in getFragments(p16)] == [Int(getPrecID(f)) for f in getFragments(p32)]
         @test getScore.(getFragments(p16)) == getScore.(getFragments(p32))
@@ -105,10 +108,41 @@ end
         end
     end
 
+    # A library built before the packed bin layout stores the four-array types; it is converted when read.
+    @testset "legacy index is packed at load" begin
+        n = 400
+        frags = synthetic_frags(n, 6)
+        l2g = UInt32.(1001:1000 + n)
+        function legacy_bins(p)                        # the four arrays the old builder wrote
+            b = getFragBins(p).bins; nb = length(b) - 1
+            SoAFragBins{Float32}(Float32[x.low for x in b[1:nb]], getFragBins(p).highs,
+                                 UInt32[x.first_frag for x in b[1:nb]], UInt32[b[i + 1].first_frag - 1 for i in 1:nb])
+        end
+        same(p, q) = all(getfield(getFragBins(p), f) == getfield(getFragBins(q), f) for f in (:highs, :bins)) &&
+                     all(getfield(p, f) == getfield(q, f) for f in (:rt_bins, :local_to_global, :n_local_precs, :skip_hints)) &&
+                     [(getPrecID(x), getScore(x)) for x in getFragments(p)] == [(getPrecID(x), getScore(x)) for x in getFragments(q)]
+        for (I, LP, LI, PI) in ((UInt16, LocalPartition, LocalPartitionedFragmentIndex, PackedFragmentIndex),
+                                (UInt32, LocalPartition32, LocalPartitionedFragmentIndex32, PackedFragmentIndex32))
+            p = _build_local_partition(copy(frags), l2g, I(n), 0.0f0, 2.0f0, 3.0f0)
+            old = LP{Float32}(legacy_bins(p), getRTBins(p), getFragments(p), p.local_to_global, p.n_local_precs, getSkipHints(p))
+            legacy = LI{Float32}([old], [(400.0f0, 410.0f0)], 1)
+            new = packed(legacy)
+            @test new isa PI{Float32} && same(getPartition(new, 1), p)
+            @test packed(new) === new                                   # already packed: returned as is
+            mktempdir() do dir                                          # the path SearchDIA reads an index through
+                path = joinpath(dir, "partitioned_fragment_index.jls")
+                Pioneer.serialize_to_jls(path, legacy)
+                @test Pioneer.deserialize_from_jls(path) isa LI{Float32}
+                loaded = Pioneer.get_fragment_index!(Pioneer.LazyFragmentIndex{PI{Float32}}(path))
+                @test loaded isa PI{Float32} && same(getPartition(loaded, 1), p)
+            end
+        end
+    end
+
     @testset "get_partition_range on a UInt32 index" begin
-        parts = [LocalPartition32{Float32}(SoAFragBins{Float32}(Float32[], Float32[], UInt32[], UInt32[]),
+        parts = [PackedPartition32{Float32}(PackedFragBins{Float32}(),
                      FragIndexBin{Float32}[], LocalFragment32[], UInt32[], UInt32(0), UInt16[]) for _ in 1:3]
-        pfi = LocalPartitionedFragmentIndex32{Float32}(parts, [(400.0f0, 410.0f0), (410.0f0, 420.0f0), (420.0f0, 430.0f0)], 3)
+        pfi = PackedFragmentIndex32{Float32}(parts, [(400.0f0, 410.0f0), (410.0f0, 420.0f0), (420.0f0, 430.0f0)], 3)
         @test get_partition_range(pfi, 405.0f0, 415.0f0) == (1, 2)
         @test get_partition_range(pfi, 421.0f0, 425.0f0) == (3, 3)
         @test getNPartitions(pfi) == 3 && getPartition(pfi, 2) === parts[2]

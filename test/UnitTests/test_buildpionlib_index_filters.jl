@@ -105,7 +105,7 @@ using Pioneer: FragBoundModel, SplineCoefficientModel, buildPionLib, serialize_t
         indexed_fragments = Pioneer.getFragments(partition)
 
         @test length(indexed_fragments) == 2
-        @test frag_bins.lows == Float32[140.0, 230.0]
+        @test [b.low for b in frag_bins.bins[1:2]] == Float32[140.0, 230.0]
         @test frag_bins.highs[1:2] == Float32[140.0, 230.0]
         @test UInt8[Pioneer.getScore(f) for f in indexed_fragments] == UInt8[1, 2]
     finally

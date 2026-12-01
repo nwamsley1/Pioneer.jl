@@ -4,7 +4,7 @@
 # Washington University non-commercial research license.
 # See the LICENSE file in the project root for full terms.
 
-using Pioneer: SoAFragBins, LocalFragment, LocalPartition, LocalPartitionedFragmentIndex,
+using Pioneer: SoAFragBins, LocalFragment, PackedFragBins, PackedPartition, PackedFragmentIndex,
     FragIndexBin, MAX_LOCAL_PRECS,
     getFragBins, getRTBins, getFragments, getSkipHints,
     getPartitions, getPartition, getNPartitions, get_partition_range,
@@ -37,13 +37,19 @@ using Pioneer: SoAFragBins, LocalFragment, LocalPartition, LocalPartitionedFragm
         @test partition.n_local_precs == UInt16(n_precs)
         @test length(partition.local_to_global) == n_precs
 
-        # SoA highs has SIMD padding
+        # highs has SIMD padding
         fb = getFragBins(partition)
         n_fb = length(fb)
         @test length(fb.highs) >= n_fb + 7
         for pad_i in (n_fb + 1):length(fb.highs)
             @test fb.highs[pad_i] == Float32(Inf)
         end
+
+        # one record per bin plus the sentinel; consecutive bins cover every fragment exactly once
+        @test length(fb.bins) == n_fb + 1
+        @test fb.bins[1].first_frag == 1 && fb.bins[end].first_frag == length(frag_ions) + 1
+        @test fb.bins[end].low == Float32(Inf)
+        @test all(fb.bins[i].first_frag < fb.bins[i + 1].first_frag for i in 1:n_fb)
 
         # Skip hints have correct length and are >= 1
         hints = getSkipHints(partition)
@@ -95,9 +101,8 @@ using Pioneer: SoAFragBins, LocalFragment, LocalPartition, LocalPartitionedFragm
     end
 
     @testset "Empty partition handling" begin
-        soa = SoAFragBins{Float32}(Float32[], Float32[], UInt32[], UInt32[])
-        lp = LocalPartition{Float32}(
-            soa,
+        lp = PackedPartition{Float32}(
+            PackedFragBins{Float32}(),
             FragIndexBin{Float32}[],
             LocalFragment[],
             UInt32[],
@@ -218,7 +223,7 @@ using Pioneer: SoAFragBins, LocalFragment, LocalPartition, LocalPartitionedFragm
         # mDa bins should have uniform width (check that the bin widths are consistent)
         fb_mda2 = getFragBins(partition_mda2)
         if length(fb_mda2) > 2
-            widths = [fb_mda2.highs[i] - fb_mda2.lows[i] for i in 1:length(fb_mda2)]
+            widths = [fb_mda2.highs[i] - fb_mda2.bins[i].low for i in 1:length(fb_mda2)]
             # All bin widths should be <= 2 mDa = 0.002 Da (allowing for rounding)
             for w in widths
                 @test w <= 0.003f0  # 3 mDa generous bound
@@ -228,10 +233,10 @@ using Pioneer: SoAFragBins, LocalFragment, LocalPartition, LocalPartitionedFragm
         # ppm bins should have variable width (wider at higher m/z)
         fb_ppm = getFragBins(partition_ppm)
         if length(fb_ppm) > 5
-            low_mz_widths = [fb_ppm.highs[i] - fb_ppm.lows[i] for i in 1:min(3, length(fb_ppm))
-                             if fb_ppm.lows[i] < 130.0f0]
-            high_mz_widths = [fb_ppm.highs[i] - fb_ppm.lows[i] for i in 1:length(fb_ppm)
-                              if fb_ppm.lows[i] > 170.0f0]
+            low_mz_widths = [fb_ppm.highs[i] - fb_ppm.bins[i].low for i in 1:min(3, length(fb_ppm))
+                             if fb_ppm.bins[i].low < 130.0f0]
+            high_mz_widths = [fb_ppm.highs[i] - fb_ppm.bins[i].low for i in 1:length(fb_ppm)
+                              if fb_ppm.bins[i].low > 170.0f0]
             if !isempty(low_mz_widths) && !isempty(high_mz_widths)
                 # High m/z bins should be wider than low m/z bins in ppm mode
                 @test sum(high_mz_widths)/length(high_mz_widths) > sum(low_mz_widths)/length(low_mz_widths)
@@ -239,7 +244,7 @@ using Pioneer: SoAFragBins, LocalFragment, LocalPartition, LocalPartitionedFragm
         end
     end
 
-    @testset "LocalPartitionedFragmentIndex construction" begin
+    @testset "PackedFragmentIndex construction" begin
         # Build two small partitions
         frag_ions1 = [SimpleFrag{Float32}(100.0f0, UInt32(1), 500.0f0, 1.0f0, UInt8(0), UInt8(3)),
                       SimpleFrag{Float32}(200.0f0, UInt32(2), 502.0f0, 2.0f0, UInt8(0), UInt8(5))]
@@ -249,7 +254,7 @@ using Pioneer: SoAFragBins, LocalFragment, LocalPartition, LocalPartitionedFragm
         p2 = _build_local_partition(frag_ions2, UInt32[3], UInt16(1), 10.0f0, 0.0f0, 10.0f0)
 
         bounds = [(500.0f0, 502.0f0), (510.0f0, 510.0f0)]
-        pfi = LocalPartitionedFragmentIndex{Float32}([p1, p2], bounds, 2)
+        pfi = PackedFragmentIndex{Float32}([p1, p2], bounds, 2)
 
         @test getNPartitions(pfi) == 2
         @test length(getPartitions(pfi)) == 2

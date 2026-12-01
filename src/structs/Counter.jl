@@ -114,7 +114,7 @@ stops happening once the buffers have grown to fit. Fields are sized lazily by
 Fields (all length `n_threads`):
 - `si`, `pid`        : per-thread output buffers (Int32 / UInt32, sized to est_per_thread)
 - `counters`         : per-thread `Counter{UInt16,UInt8}` (sized to `max_local+1`), for UInt16-ID indexes
-- `counters32`       : per-thread `Counter{UInt32,UInt8}`, for UInt32-ID indexes (`LocalPartitionedFragmentIndex32`)
+- `counters32`       : per-thread `Counter{UInt32,UInt8}`, for UInt32-ID indexes (`PackedFragmentIndex32`)
 - `int_bufs`         : per-thread intensity buffers for top-N peak filtering
 - `mz_low_bufs`, `mz_high_bufs`: per-thread peak mass windows, rebuilt for each
   scan/partition visit and reused across its overlapping RT bins
