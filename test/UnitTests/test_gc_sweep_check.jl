@@ -4,7 +4,7 @@
 # Washington University non-commercial research license.
 # See the LICENSE file in the project root for full terms.
 
-# BuildSpecLib warns when Julia runs a concurrent GC sweep thread (see gc_concurrent_sweep_enabled).
+# BuildSpecLib and SearchDIA warn when Julia runs a concurrent GC sweep thread (see gc_concurrent_sweep_enabled).
 
 @testset "gc_concurrent_sweep_enabled" begin
     check(; nmark = 0, nsweep = 0, env = Dict{String, String}()) =

@@ -1,4 +1,9 @@
 @echo off
+rem Copyright 2026 Washington University
+rem
+rem This file is part of Pioneer.jl and is licensed under the
+rem Washington University non-commercial research license.
+rem See the LICENSE file in the project root for full terms.
 setlocal enabledelayedexpansion
 
 if "%JULIA_NUM_THREADS%"=="" set JULIA_NUM_THREADS=auto
@@ -212,7 +217,7 @@ if "%SUBCOMMAND%"=="" (
     exit /b 1
 )
 
-rem Auto-set GC threads to half of user threads (mark threads, 1 sweep thread)
+rem Auto-set GC threads to half of user threads (mark threads, no concurrent sweep thread)
 if "%JULIA_NUM_THREADS%"=="auto" (
     set /a _THREAD_COUNT=%NUMBER_OF_PROCESSORS%
 ) else (
@@ -220,12 +225,11 @@ if "%JULIA_NUM_THREADS%"=="auto" (
 )
 set /a _GC_MARK_THREADS=(_THREAD_COUNT + 1) / 2
 if %_GC_MARK_THREADS% LSS 1 set _GC_MARK_THREADS=1
-rem Library builds run without the concurrent sweep thread: with it, large builds intermittently crashed
-rem (SIGSEGV) in the threaded fragment-index builder, and it gives no measurable speedup.
-set _GC_SWEEP_THREADS=1
-if /I "%SUBCOMMAND%"=="predict" set _GC_SWEEP_THREADS=0
-if /I "%SUBCOMMAND%"=="build" set _GC_SWEEP_THREADS=0
-set JULIA_NUM_GC_THREADS=%_GC_MARK_THREADS%,%_GC_SWEEP_THREADS%
+rem No concurrent GC sweep thread (,0) for any subcommand. With one (,1), Julia 1.12 crashed intermittently
+rem (SIGSEGV from GC heap corruption): first in threaded library builds, later in searches. A GC stress test
+rem crashed in 17 of 91 ten-minute runs with it and in 0 of 375 without, and it gives no measurable speedup
+rem (48-run search, 33 alternating runs: median 1,229 s with it, 1,228 s without).
+set JULIA_NUM_GC_THREADS=%_GC_MARK_THREADS%,0
 
 rem Map aliases to canonical executable names
 if /I "%SUBCOMMAND%"=="search" set SUBCOMMAND=SearchDIA

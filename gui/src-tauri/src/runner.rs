@@ -1,3 +1,9 @@
+// ©2026 Washington University
+//
+// This file is part of Pioneer.jl and is licensed under the
+// Washington University non-commercial research license.
+// See the LICENSE file in the project root for full terms.
+
 //! Spawning a Pioneer executable and streaming its output to the frontend.
 //!
 //! One job == one child process. Output is streamed line-by-line as it is
@@ -154,12 +160,11 @@ pub struct Spec {
 }
 
 /// `JULIA_NUM_GC_THREADS` for a job: `ceil(threads / 2)` mark threads, matching the
-/// `pioneer` wrapper, and one concurrent sweep thread -- except for BuildSpecLib, which
-/// runs without it: with it, large library builds intermittently crashed (SIGSEGV) in
-/// the threaded fragment-index builder, and it gives no measurable speedup.
-pub fn gc_threads_env(command: pioneer::Command, threads: u32) -> String {
-    let sweep = if matches!(command, pioneer::Command::BuildSpecLib) { 0 } else { 1 };
-    format!("{},{}", ((threads + 1) / 2).max(1), sweep)
+/// `pioneer` wrapper, and no concurrent sweep thread for any command. With one (`,1`),
+/// Julia 1.12 crashed intermittently (SIGSEGV from GC heap corruption), first in library
+/// builds and later in searches, and it gives no measurable speedup.
+pub fn gc_threads_env(threads: u32) -> String {
+    format!("{},0", ((threads + 1) / 2).max(1))
 }
 
 /// Where the params file for a job is written.
@@ -233,7 +238,7 @@ pub fn start(app: AppHandle, jobs: Arc<Jobs>, spec: Spec) -> Result<Started, Str
         // which leaves GC threads defaulting to the full worker count.
         // Matches the `pioneer` wrapper's own formula, `(threads + 1) / 2`,
         // i.e. ceil rather than floor — so the GUI and the shell script agree.
-        let gc = gc_threads_env(spec.command, spec.threads);
+        let gc = gc_threads_env(spec.threads);
         envs.push(("JULIA_NUM_THREADS".into(), spec.threads.to_string()));
         envs.push(("JULIA_NUM_GC_THREADS".into(), gc.clone()));
         env_summary = format!(
@@ -679,11 +684,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn library_builds_run_without_the_concurrent_gc_sweep_thread() {
-        assert_eq!(gc_threads_env(pioneer::Command::BuildSpecLib, 12), "6,0");
-        assert_eq!(gc_threads_env(pioneer::Command::SearchDia, 12), "6,1");
-        assert_eq!(gc_threads_env(pioneer::Command::SearchDia, 1), "1,1");
-        assert_eq!(gc_threads_env(pioneer::Command::BuildSpecLib, 7), "4,0");
+    fn jobs_run_without_the_concurrent_gc_sweep_thread() {
+        assert_eq!(gc_threads_env(12), "6,0");
+        assert_eq!(gc_threads_env(1), "1,0");
+        assert_eq!(gc_threads_env(7), "4,0");
+        assert_eq!(gc_threads_env(0), "1,0");
     }
 
     /// Feed bytes through the splitter and apply the frontend's replace rule,

@@ -124,6 +124,13 @@ function SearchDIA(params_path::String)
         @user_print "Starting SearchDIA"
         @user_print repeat("=", 90)
         @user_info "\nStarting search at: $(Dates.now())"
+        # GC threads are fixed at startup, so this can only warn; the pioneer wrappers and the GUI
+        # launch searches with `,0` already.
+        if gc_concurrent_sweep_enabled()
+            @user_warn "Julia is running with a concurrent GC sweep thread (--gcthreads=N,1 or " *
+                       "JULIA_NUM_GC_THREADS=N,1). Searches have crashed intermittently (segmentation " *
+                       "fault) with it enabled; relaunch with --gcthreads=N,0 if this search crashes."
+        end
         @user_info "Output directory: $(params.paths[:results])"
         log_memory_limit()
 

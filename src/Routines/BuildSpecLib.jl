@@ -29,7 +29,8 @@ end
 """
     gc_concurrent_sweep_enabled() -> Bool
 
-Whether this Julia process runs a concurrent GC sweep thread. `--gcthreads=N,M` shows up in
+Whether this Julia process runs a concurrent GC sweep thread (BuildSpecLib and SearchDIA warn when
+it does). `--gcthreads=N,M` shows up in
 `Base.JLOptions()`; when the flag is absent Julia reads `JULIA_NUM_GC_THREADS` instead.
 """
 function gc_concurrent_sweep_enabled(; nmark::Integer = Base.JLOptions().nmarkthreads,
