@@ -88,14 +88,31 @@ function updateHuberResiduals!(
     return nothing
 end
 
+# Newton-step residual update over matched entries only: miss rows are never read during
+# Newton (their residual is nzval * x, see getHuberDerivatives!) and are refreshed at the end
+# of solveHuber!.
+@inline function updateHuberMatchedResiduals!(
+    Hs::SparseArrayFused{Ti,T},
+    r::Vector{T},
+    col::Int64,
+    X1::T,
+    X0::T,
+) where {Ti<:Integer,T<:AbstractFloat}
+    @inbounds @fastmath for i in Int(Hs.colptr[col]):(Int(Hs.miss_start[col]) - 1)
+        row_val = Hs.rowval[i]
+        r[row_val] += Hs.nzval[i] * (X1 - X0)
+    end
+    return nothing
+end
+
 @inline function huber_inv_sqrt_approx(x::Float32)
     bits = reinterpret(UInt32, x)
     y = reinterpret(Float32, UInt32(0x5f3759df) - (bits >> 1))
     return y * (1.5f0 - 0.5f0 * x * y^2)
 end
 
-function getHuberDerivatives!(
-    Hs::AbstractSparseDesignMatrix{Ti,Float32},
+@inline function getHuberDerivatives!(
+    Hs::SparseArrayFused{Ti,Float32},
     r::Vector{Float32},
     col::Int64,
     delta::Float32,
@@ -105,9 +122,21 @@ function getHuberDerivatives!(
 ) where {Ti<:Integer}
     L1 = 0.0f0
     L2 = 0.0f0
-    @inbounds @fastmath for i in Hs.colptr[col]:(Hs.colptr[col + 1] - 1)
+    lo = Int(Hs.colptr[col]); ms = Int(Hs.miss_start[col]); hi = Int(Hs.colptr[col + 1]) - 1
+    @inbounds @fastmath for i in lo:(ms - 1)
         rval = r[Hs.rowval[i]]
         hsval = Hs.nzval[i]
+        RS = 1.0f0 + (rval / delta)^2
+        R = huber_inv_sqrt_approx(RS)
+        hsval_r = hsval * R
+
+        L1 += hsval_r * rval
+        L2 += hsval * hsval_r * R^2
+    end
+    # Misses: own row, zero observed intensity, so the residual is exactly nzval * xk.
+    @inbounds @fastmath for i in ms:hi
+        hsval = Hs.nzval[i]
+        rval = hsval * xk
         RS = 1.0f0 + (rval / delta)^2
         R = huber_inv_sqrt_approx(RS)
         hsval_r = hsval * R
@@ -221,7 +250,7 @@ function huber_newton_bisection!(
             X1[col] = max(X1[col] - update_rule, 0.0f0)
             n += 1
 
-            updateHuberResiduals!(Hs, r, col, X1[col], X0)
+            updateHuberMatchedResiduals!(Hs, r, col, X1[col], X0)
 
             abs_change = abs(X1[col] - X0)
             if !iszero(X0)
@@ -233,8 +262,8 @@ function huber_newton_bisection!(
 
         if n == max_iter_newton
             X1[col] = 0.0f0
-            # Recompute r = Hw - y exactly. Undoing a diverged Newton iterate (1e19+) through
-            # updateHuberResiduals! cancels catastrophically in Float32 and wipes the observed
+            # Recompute r = Hw - y exactly, miss rows included (bisection reads them). Undoing a
+            # diverged Newton iterate (1e19+) through updateHuberResiduals! cancels catastrophically in Float32 and wipes the observed
             # intensities out of r, corrupting every other column in the scan.
             initResiduals!(r, Hs, X1)
             L1 = getHuberL1(Hs, r, col, delta, lambda, X1[col], regularization_type)
@@ -270,8 +299,10 @@ function solveHuber!(
     max_weight::Float32 = HUBER_DEFAULT_MAX_WEIGHT,
 ) where {Ti<:Integer}
     newton_rel_tol = relative_convergence_threshold
+    set_miss_starts!(Hs)
 
     i = 0
+    converged = false
     while i < max_iter_outer
         max_rel_change = 0.0f0
         for col in 1:Hs.n
@@ -292,11 +323,19 @@ function solveHuber!(
             end
         end
 
-        max_rel_change < relative_convergence_threshold && return (true, i)
+        if max_rel_change < relative_convergence_threshold
+            converged = true
+            break
+        end
         i += 1
     end
 
-    return (false, max_iter_outer)
+    # Miss rows were skipped during Newton; set them to their exact residual nzval * w.
+    @inbounds for col in 1:Hs.n, k in Hs.miss_start[col]:(Hs.colptr[col + 1] - 1)
+        r[Hs.rowval[k]] = Hs.nzval[k] * X1[col]
+    end
+
+    return (converged, converged ? i : max_iter_outer)
 end
 
 function with_huber_delta(solver::HuberSolver, delta::Float32)

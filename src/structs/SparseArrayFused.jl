@@ -36,6 +36,9 @@ Column-sparse design matrix produced by the fused per-precursor scan path.
 - `colptr::Vector{Ti}`: CSC column pointer. `colptr[c]:colptr[c+1]-1` gives
   the entry range for column `c`. Written directly by `finalize_column!`;
   no sortSparse! step.
+- `miss_start::Vector{Ti}`: solver scratch, filled by `set_miss_starts!`.
+  `miss_start[c]` is the first entry of column `c`'s trailing run of misses
+  (`colptr[c+1]` when it has none).
 
 # Lifecycle
 1. `reset!(sa)` — clear counters + zero touched entries.
@@ -53,7 +56,12 @@ mutable struct SparseArrayFused{Ti<:Integer, T<:AbstractFloat} <: AbstractSparse
     meta::Vector{UInt8}
     rank::Vector{UInt8}
     colptr::Vector{Ti}
+    miss_start::Vector{Ti}
 end
+
+# Positional form without the solver scratch (allocated on first solve).
+SparseArrayFused{Ti,T}(n_vals, m, n, rowval, nzval, x, meta, rank, colptr) where {Ti,T} =
+    SparseArrayFused{Ti,T}(n_vals, m, n, rowval, nzval, x, meta, rank, colptr, Ti[])
 
 # Packed-meta layout: bit 0 = matched, bits 1-7 = isotope index (0..127).
 @inline pack_meta(matched::Bool, iso::UInt8) =
@@ -74,6 +82,7 @@ SparseArrayFused(N::I) where {I<:Integer} = SparseArrayFused(
     fill(UInt8(1), N),  # meta — default matched=true, iso=0 (mirrors SparseArray)
     zeros(UInt8, N),    # rank
     zeros(I, N),        # colptr
+    zeros(I, N),        # miss_start
 )
 
 function reset!(sa::SparseArrayFused{Ti,T}) where {Ti<:Integer,T<:AbstractFloat}
@@ -125,4 +134,27 @@ function grow_colptr_if_needed!(sa::SparseArrayFused{Ti,T}, needed_cols::Integer
         append!(sa.colptr, zeros(Ti, needed_cols + 1 - length(sa.colptr)))
     end
     return
+end
+
+"""
+    set_miss_starts!(sa)
+
+Fill `sa.miss_start` with the first entry of each column's trailing run of misses
+(unmatched entries with zero observed intensity). Both writers (`finalize_column!`,
+`build_ms1_design_matrix!`) put a column's misses after its matches, each on its own
+synthetic row that no other column touches. So a miss row's residual is exactly
+`nzval * w[col]`, and solvers can skip reading and updating it. One pass over the
+entries; called once per solve.
+"""
+function set_miss_starts!(sa::SparseArrayFused{Ti,T}) where {Ti,T}
+    length(sa.miss_start) < sa.n && resize!(sa.miss_start, sa.n)
+    @inbounds for col in 1:sa.n
+        k = Int(sa.colptr[col + 1])
+        lo = Int(sa.colptr[col])
+        while k > lo && !unpack_matched(sa.meta[k - 1]) && iszero(sa.x[k - 1])
+            k -= 1
+        end
+        sa.miss_start[col] = Ti(k)
+    end
+    return nothing
 end
