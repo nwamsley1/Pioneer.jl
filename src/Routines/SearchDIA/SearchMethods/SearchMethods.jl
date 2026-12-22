@@ -38,7 +38,7 @@ function execute_search(
 
     # Stages without per-file work skip opening every raw file (a .tdfs open loads its side table).
     for (ms_file_idx, spectra) in (uses_per_file_spectra(search_type) ? ProgressBar(enumerate(msdr)) : ())
-        zt_prepare_file!(search_context, params, ms_file_idx, spectra)   # scanning-quad (ZT/context.jl)
+        init_file_state!(search_context, params, ms_file_idx)   # PSM memory budget (ZT/context.jl)
         process_file!(search_results, search_parameters, search_context, ms_file_idx, spectra)
         process_search_results!(search_results, search_parameters, search_context, ms_file_idx, spectra)
         reset_results!(search_results)
@@ -301,7 +301,6 @@ function initSimpleSearchContext(
         zeros(Float32, 5000),  # scan_corrected_mz
         zeros(Float32, 5000),  # scan_obs_low
         zeros(Float32, 5000),  # scan_obs_high
-        NaN32,                 # deconv_tol: no per-file override
         PeakDecodeBuffer(),    # decode_buf
     )
 end

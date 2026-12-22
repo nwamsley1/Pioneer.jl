@@ -10,7 +10,7 @@
 
 using Test
 using Pioneer
-using Pioneer: convertSciex, main_convertSciex, ask_zt_scan
+using Pioneer: convertSciex, main_convertSciex
 
 @testset "convertSciex input handling" begin
     root = mktempdir()
@@ -38,17 +38,11 @@ using Pioneer: convertSciex, main_convertSciex, ask_zt_scan
         main_convertSciex(["--zt", "--no-zt", empty])
     end == 1
 
-    # ZT Scan DIA is always asked: y / n / Enter (No); an error with no terminal to ask on
-    ask(s) = ask_zt_scan(; input = IOBuffer(s), output = devnull, interactive = true)
-    @test ask("\n") == false && ask("n\n") == false && ask("y\n") == true && ask("YES\n") == true
-    @test ask("maybe\ny\n") == true
-    @test_throws ArgumentError ask_zt_scan(; input = IOBuffer("y\n"), output = devnull, interactive = false)
-
     wiff = get(ENV, "PIONEER_TEST_WIFF", "")
     if !isempty(wiff)
         out = mktempdir()
         paths = redirect_stdout(devnull) do
-            convertSciex(wiff; output_dir = out, zt_scan = false)
+            convertSciex(wiff; output_dir = out)
         end
         @test length(paths) == 1 && Pioneer.is_scxs_path(only(paths))
         d = Pioneer.loadMassSpecData(only(paths))

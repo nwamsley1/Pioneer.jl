@@ -1,3 +1,9 @@
+// ©2026 Washington University
+//
+// This file is part of Pioneer.jl and is licensed under the
+// Washington University non-commercial research license.
+// See the LICENSE file in the project root for full terms.
+
 /** Field validation.
  *
  *  The numeric rules are ported verbatim from `numSpecs()` / `numError()` in
@@ -638,14 +644,14 @@ export function convertInputNote(p: ConvertParams, info: PathInfo): Note {
   if (p.inputMode === 'files') {
     const files = p.inputFiles
     if (files.length === 0) return NONE
-    const bad = files.filter((f) => !/\.(raw|mzml)$/i.test(f.trim()))
+    const bad = files.filter((f) => !/\.(raw|mzml|wiff)$/i.test(f.trim()))
     if (bad.length) {
       // Named, not counted: with a list on screen, "2 files are not supported"
       // still leaves you hunting for which.
       const names = bad.slice(0, 3).map((f) => f.trim().split(/[\\/]/).pop())
       return {
         level: 'error',
-        msg: `Not a .raw or .mzML file: ${names.join(', ')}${bad.length > 3 ? `, and ${bad.length - 3} more` : ''}.`,
+        msg: `Not a .raw, .mzML or .wiff file: ${names.join(', ')}${bad.length > 3 ? `, and ${bad.length - 3} more` : ''}.`,
       }
     }
     // Two files of the same name cannot share the one folder each converter is
@@ -794,10 +800,6 @@ export function validateConvertRun(
   }
   if (inputNote.level === 'error') return { key: 'convertInput', msg: inputNote.msg }
   if (outputNote.level === 'error') return { key: 'convertOutput', msg: outputNote.msg }
-  // The .wiff does not record the scan mode, so SCIEX conversion always asks.
-  if (p.inputMode === 'folder' && p.format === 'sciex' && !p.ztScan) {
-    return { key: 'convertZtScan', msg: 'Say whether these SCIEX runs are ZT Scan DIA.' }
-  }
   // Only the fields the converters that will actually run read. A list can hold
   // both formats, so it is checked against both; a stale batch size left over
   // from a RAW run must not block an mzML-only conversion that ignores it.

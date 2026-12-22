@@ -1,3 +1,9 @@
+// ©2026 Washington University
+//
+// This file is part of Pioneer.jl and is licensed under the
+// Washington University non-commercial research license.
+// See the LICENSE file in the project root for full terms.
+
 //! Real filesystem answers for the questions the form asks.
 //!
 //! The design prototype faked all of this — it checked "does the string contain
@@ -343,6 +349,22 @@ pub fn stage_files(job_id: &str, subdir: &str, files: &[String]) -> Result<Strin
             symlink_dir(&src, &dst)?;
             seen.push(name);
             continue;
+        }
+        // A SCIEX .wiff holds only the run's metadata; its spectra are in the .wiff.scan beside it, which
+        // convertSciex opens by name. Stage both, or the run cannot be read.
+        if is_wiff_name(&name) {
+            let scan_name = format!("{name}.scan");
+            let scan_src = src.with_file_name(&scan_name);
+            if !scan_src.is_file() {
+                return Err(format!(
+                    "{file} has no {scan_name} beside it. A SCIEX .wiff run needs its .wiff.scan in the same folder."
+                ));
+            }
+            let scan_dst = dir.join(&scan_name);
+            if scan_dst.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&scan_dst);
+            }
+            link_file(&scan_src, &scan_dst)?;
         }
         link_file(&src, &dst)?;
         seen.push(name);
@@ -980,5 +1002,113 @@ mod real_library_tests {
                 i.prediction_model, i.length_range, i.charge_range, i.variable_mods, i.fastas
             );
         }
+    }
+
+    /// A staged SCIEX .wiff brings its .wiff.scan along; one without it is refused.
+    #[test]
+    fn stage_wiff_brings_its_scan() {
+        use super::stage_files;
+        use std::path::PathBuf;
+        let d = std::env::temp_dir().join(format!("pio-stage-wiff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("run.wiff"), b"w").unwrap();
+        std::fs::write(d.join("run.wiff.scan"), b"s").unwrap();
+        std::fs::write(d.join("lone.wiff"), b"w").unwrap();
+        let id = format!("wiff-{}", std::process::id());
+        let staged = stage_files(&id, "sciex_in", &[d.join("run.wiff").to_string_lossy().into_owned()]).unwrap();
+        let staged = PathBuf::from(staged);
+        assert!(staged.join("run.wiff").is_file() && staged.join("run.wiff.scan").is_file());
+        let err = stage_files(&format!("{id}-b"), "sciex_in", &[d.join("lone.wiff").to_string_lossy().into_owned()]);
+        assert!(err.unwrap_err().contains("lone.wiff.scan"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Inputs that hold SCIEX data from mzML, by full path: `.mzML` files whose header names a SCIEX source (as
+/// msConvert writes it: the ABI WIFF format / WIFF nativeID terms, the `pwiz_Reader_ABI` software or a `.wiff` /
+/// `.wiff2` / `.wiff.scan` source file; the same test as Pioneer's `sciex_mzml_source`), and `.arrow` files that
+/// convertMzML labelled `source_vendor = sciex`. A folder is looked into one level deep. So the app can warn before
+/// converting or searching them; Pioneer's log says the same.
+pub fn sciex_mzml_inputs(paths: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in paths {
+        let p = PathBuf::from(p.trim());
+        let files: Vec<PathBuf> = if p.is_dir() {
+            let mut v: Vec<PathBuf> = std::fs::read_dir(&p)
+                .map(|it| it.flatten().map(|e| e.path()).filter(|q| q.is_file()).collect())
+                .unwrap_or_default();
+            v.sort();
+            v
+        } else {
+            vec![p]
+        };
+        for f in files {
+            let lower = f.to_string_lossy().to_ascii_lowercase();
+            let hit = if lower.ends_with(".mzml") {
+                mzml_header_is_sciex(&f)
+            } else if lower.ends_with(".arrow") {
+                arrow_is_sciex_mzml(&f)
+            } else {
+                false
+            };
+            if hit {
+                out.push(f.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out
+}
+
+fn mzml_header_is_sciex(f: &Path) -> bool {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = std::fs::File::open(f) else { return false };
+    for line in BufReader::new(file).lines().take(2000) {
+        let Ok(l) = line else { return false };
+        if l.contains("<run ") {
+            break;
+        }
+        let low = l.to_ascii_lowercase();
+        if l.contains("MS:1000562") || l.contains("MS:1000770") || l.contains("pwiz_Reader_ABI")
+            || low.contains(".wiff\"") || low.contains(".wiff2\"") || low.contains(".wiff.scan\"")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The label sits in the Arrow schema's custom metadata, written in the file's first message: read 64 KB.
+fn arrow_is_sciex_mzml(f: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(f) else { return false };
+    let mut buf = vec![0u8; 65536];
+    let n = file.read(&mut buf).unwrap_or(0);
+    let head = &buf[..n];
+    let has = |needle: &[u8]| head.windows(needle.len()).any(|w| w == needle);
+    has(b"source_vendor") && has(b"sciex") && has(b"source_format")
+}
+
+#[cfg(test)]
+mod sciex_mzml_tests {
+    use super::sciex_mzml_inputs;
+
+    #[test]
+    fn finds_sciex_mzml_and_labelled_arrow() {
+        let d = std::env::temp_dir().join(format!("pio-sciex-mzml-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("sx.mzML"), "<mzML>\n<sourceFile id=\"WIFF\" name=\"a.wiff\">\n<run id=\"r\">\n").unwrap();
+        std::fs::write(d.join("th.mzML"), "<mzML>\n<sourceFile id=\"RAW1\" name=\"a.raw\">\n<run id=\"r\">\n").unwrap();
+        std::fs::write(d.join("sx.arrow"), b"ARROW1..source_format..mzML..source_vendor..sciex..").unwrap();
+        std::fs::write(d.join("th.arrow"), b"ARROW1....").unwrap();
+        let got: Vec<String> = sciex_mzml_inputs(&[d.to_string_lossy().into_owned()])
+            .iter()
+            .map(|p| std::path::Path::new(p).file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(got, vec!["sx.arrow".to_string(), "sx.mzML".to_string()]);
+        let one = sciex_mzml_inputs(&[d.join("th.mzML").to_string_lossy().into_owned()]);
+        assert!(one.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -25,6 +25,7 @@ const FIXTURE_WIFF = joinpath(FIXTURES, "sciex_wiff_fixture", "BenchSample_B_nsw
     include("test_scan.jl")
     include("test_container.jl")
     include("test_metadata.jl")
+    include("test_desum.jl")
     if isfile(FIXTURE_WIFF)
         include("test_fixture.jl")
     else

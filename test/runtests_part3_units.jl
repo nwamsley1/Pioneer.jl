@@ -49,9 +49,6 @@ include("./UnitTests/test_score_groups.jl")
 include("./UnitTests/test_remove_temp_data.jl")
 
 # Scanning-quad (ZT) meta-scan expansion + collapse
-include("./UnitTests/test_zt_expand_to_metascans.jl")
-include("./UnitTests/test_zt_metascan_collapse.jl")
-include("./UnitTests/test_zt_map_any_hit_to_center.jl")
 
 # Fused per-precursor scan pipeline
 include("./UnitTests/test_fused_prec_filters.jl")
@@ -149,8 +146,7 @@ include("./UnitTests/test_run_summary.jl")
 include("./UnitTests/test_sparse_maxlfq.jl")
 include("./UnitTests/test_calibration_qc.jl")
 include("./UnitTests/test_precursor_long_export.jl")
-include("./UnitTests/test_zt_mode.jl")
-include("./UnitTests/test_zt_partition_merge.jl")
+include("./UnitTests/test_partition_merge.jl")
 include("./UnitTests/test_file_name_labels.jl")
 
 # FileOperations pipeline

@@ -7,9 +7,9 @@
 # ZT multi-chunk main search: the k-way merge of sorted chunk files into precursor-complete files.
 
 using Test, Arrow, DataFrames, Random
-using Pioneer: zt_merge_by_precursor, _check_precursor_part
+using Pioneer: merge_by_precursor, _check_precursor_part
 
-@testset "ZT merge into precursor-complete files" begin
+@testset "PSM merge into precursor-complete files" begin
     rng = MersenneTwister(7)
     dir = mktempdir()
     # 5 chunks (cycle ranges); precursors elute across neighbouring chunks, so most are split
@@ -25,7 +25,7 @@ using Pioneer: zt_merge_by_precursor, _check_precursor_part
     sort!(all_rows, [:precursor_idx, :scan_idx])
     for target in (1, 97, 500, 10_000)
         out = DataFrame[]
-        n = zt_merge_by_precursor(df -> push!(out, df), paths; target_rows = target)
+        n = merge_by_precursor(df -> push!(out, df), paths; target_rows = target)
         @test n == length(out)
         merged = reduce(vcat, out)
         @test merged == all_rows                               # same rows, same order, same values

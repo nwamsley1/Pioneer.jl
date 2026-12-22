@@ -431,9 +431,6 @@ function process_file!(
             writeArrow(joinpath(dump_dir, getParsedFileName(search_context, ms_file_idx) * ".arrow"), ms1_chromatograms)
         end
     end
-    # Scanning-quad (ZT): one point per precursor per cycle (ZT/chromatogram_collapse.jl).
-    zt_geom = getZTGeometry(search_context, Int64(ms_file_idx))
-    chromatograms = zt_collapse_chromatograms(zt_geom, chromatograms, spectra, search_context)
     if nrow(chromatograms) > 0
         # WH smoothing uses precursor transmission as both a correction factor
         # and an observation weight. Separate-trace mode also uses isotope
@@ -450,7 +447,6 @@ function process_file!(
             getIsolationWidthMzs(spectra),
             compute_isotope_set = compute_chromatogram_isotope_sets(params.isotope_tracetype),
         )
-        zt_reset_transmission!(zt_geom, chromatograms)
     end
     # Ion-mobility data: attach the grid coordinates the 2D integrator needs, and convert the
     # mobility band from 1/K0 to IM scans with this file's scan-to-1/K0 slope (im_half_width_scans),

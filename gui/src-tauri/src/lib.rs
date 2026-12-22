@@ -1,3 +1,9 @@
+// ©2026 Washington University
+//
+// This file is part of Pioneer.jl and is licensed under the
+// Washington University non-commercial research license.
+// See the LICENSE file in the project root for full terms.
+
 mod history;
 mod paths;
 mod pioneer;
@@ -107,6 +113,13 @@ fn inspect_path(path: String) -> paths::PathInfo {
 #[tauri::command]
 async fn storage_kinds(paths: Vec<String>) -> Vec<storage::StorageInfo> {
     tauri::async_runtime::spawn_blocking(move || storage::kinds(&paths)).await.unwrap_or_default()
+}
+
+/// The inputs that are SCIEX data from mzML (see `paths::sciex_mzml_inputs`), for the warning before a convert or
+/// search. Off the main thread: a folder of large files is read header by header.
+#[tauri::command]
+async fn sciex_mzml_inputs(paths: Vec<String>) -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(move || paths::sciex_mzml_inputs(&paths)).await.unwrap_or_default()
 }
 
 /// The `.arrow` files in a folder, for a search that fans out one run per file.
@@ -280,6 +293,7 @@ pub fn run() {
             uninstall_this_version,
             inspect_path,
             storage_kinds,
+            sciex_mzml_inputs,
             list_arrow_files,
             stage_files,
             read_config,

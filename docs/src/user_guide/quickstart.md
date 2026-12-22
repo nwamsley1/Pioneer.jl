@@ -17,12 +17,15 @@ Pioneer searches converted files rather than the vendor formats. Open **Convert*
 
 ![The Convert screen](../assets/gui/convertraw.png)
 
-1. Under **Format**, choose the data type: Thermo `.raw`, `.mzML`, Bruker `.d`, or SCIEX `.wiff`.
-2. Under **Input**, choose a folder of raw files, or individual files.
-3. Optionally choose an **Output folder**. By default the converted files go into an `arrow_out` folder inside the input folder.
-4. Click **Run Convert**.
+1. Under **Input**, choose **Folder** or **Files**:
+   * **Folder:** pick the data type under **Format** (Thermo `.raw`, `.mzML`, Bruker `.d`, or SCIEX `.wiff`), then choose a folder; every run of that type in it is converted. For Bruker, the folder can also be a single `.d` run; for SCIEX, a single `.wiff`.
+   * **Files:** click **Choose files** and pick individual Thermo `.raw`, `.mzML` or SCIEX `.wiff` files; mixing them is fine, and the list shows how many of each it holds. Bruker `.d` runs are folders, so Bruker is converted with **Folder** only.
+2. Choose an **Output folder**. With **Folder** it is optional: by default the converted files go into an `arrow_out` (Bruker: `tdfs_out`, SCIEX: `scxs_out`) folder inside the input folder. With **Files** it is required.
+3. Click **Run Convert**.
 
 Thermo and mzML files become `.arrow` files, Bruker runs become `.tdfs` files, and SCIEX runs become `.scxs` files. Turn on **Skip existing** to resume a conversion without redoing finished files.
+
+A SCIEX run is a `.wiff` file with its `.wiff.scan` file beside it, in the same folder; a `.wiff` without its `.wiff.scan` is refused by name. On Windows the folder picker does not show files, so the `.wiff` files are not visible when you choose a folder; use **Files** to see and pick them one by one. ZT Scan DIA runs are recognised automatically (see [Tested Instruments](@ref)).
 
 ## 2. Get a Spectral Library
 
