@@ -459,6 +459,29 @@
         @test isempty(filter(is_decoy, result))
     end
     
+    @testset "decoys keep their target's cleavage sites" begin
+        @test sort(Pioneer.cleavage_fixed_residues(r"[KR][^P]")) == ['K', 'P', 'R']
+        @test sort(Pioneer.cleavage_fixed_residues(r"[KR]")) == ['K', 'R']
+        @test sort(Pioneer.cleavage_fixed_residues(r"[DE]")) == ['D', 'E']
+        @test isempty(Pioneer.cleavage_fixed_residues(r"."))   # nonspecific: every bond cuts, nothing to fix
+
+        trypsin = r"[KR][^P]"
+        sites(s) = [m.offset for m in eachmatch(trypsin, s[1:end-1], overlap = true)]
+        # 0-missed-cleavage peptides with internal KP/RP, a missed cleavage (LKA) and prolines elsewhere
+        seqs = ["APEKPLDGIVRPSTMK", "PEPTIDEKPAGLMNR", "GALKAVDPESTIR", "MPEDRPAFGHILK", "SLPTVAPKPEDLLR"]
+        entries = [FastaEntry("P$i", "", "", "", "human", "test", s, UInt32(10), missing, missing,
+                              UInt8(0), UInt32(i), UInt32(i), UInt8(0), false) for (i, s) in enumerate(seqs)]
+        for _ in 1:50
+            result = Pioneer.add_decoy_sequences_grouped(entries;
+                fixed_chars = Pioneer.cleavage_fixed_residues(trypsin))
+            for d in filter(is_decoy, result)
+                t = only(s for s in seqs if sort(collect(s)) == sort(collect(get_sequence(d))))
+                @test sites(get_sequence(d)) == sites(t)                     # same internal sites, same places
+                @test (get_sequence(d)[1] == 'P') == (t[1] == 'P')           # N-side bond stays a cleavage site
+            end
+        end
+    end
+
     @testset "add_entrapment_sequences" begin
         # Create test entries
         entries = [

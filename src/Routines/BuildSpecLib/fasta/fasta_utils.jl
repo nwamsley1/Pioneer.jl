@@ -415,13 +415,36 @@ function add_entrapment_sequences_grouped(
 end
 
 mutable struct ShuffleSeq
-    old_sequence::String 
+    old_sequence::String
     new_sequence::Vector{Char}
     new_positions::Vector{UInt8}
     movable_positions::Vector{UInt8}
     n_movable::UInt8
     sequence_length::UInt8
     fixed_chars::Vector{Char}
+end
+
+"""
+    cleavage_fixed_residues(regex::Regex) -> Vector{Char}
+
+Residues that a shuffled or reversed decoy (or entrapment) must keep in place so that it has exactly its
+target's cleavage sites, for the digestion rule `regex` (a match at offset `i` cuts after residue `i`).
+
+Each amino acid is classed by whether a bond with it on the left cuts (its row, against every right residue)
+and whether a bond with it on the right cuts (its column). Residues whose row and column are the most common
+ones are interchangeable: moving them among the movable positions changes no bond, including the bond before
+the peptide's first residue, whatever residue precedes it. Every other residue is returned and stays fixed.
+For trypsin `[KR][^P]` this is K, R and P (P blocks a cut after K/R, so moving it would create or remove a
+site); for `[KR]` it is K and R. Assumes a rule decided by the two residues at the bond.
+"""
+function cleavage_fixed_residues(regex::Regex)::Vector{Char}
+    aas = collect("ACDEFGHIKLMNPQRSTVWY")
+    cuts(a, b) = any(m -> m.offset == 1, eachmatch(regex, string(a, b), overlap = true))
+    rows = [[cuts(a, b) for b in aas] for a in aas]
+    cols = [[cuts(a, b) for a in aas] for b in aas]
+    mode(v) = argmax(x -> count(==(x), v), v)
+    common_row, common_col = mode(rows), mode(cols)
+    return [aas[i] for i in eachindex(aas) if rows[i] != common_row || cols[i] != common_col]
 end
 
 """
