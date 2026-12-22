@@ -114,6 +114,21 @@ end
     @test metrics[4] in (0.0,1.0)
 end
 
+@testset "Quadrupole fit needs one point per bin" begin
+    truth = Pioneer.RazoQuadParams(0.8f0,0.9f0,3f0,4f0)
+    table(n, w) = (x0 = Float32.(range(-w/2-0.5, w/2+0.5, length=n)); x1 = x0 .+ 0.5f0;
+        DataFrame(x0=x0, x1=x1, yt=[Pioneer.F(truth,a,b) for (a,b) in zip(x0,x1)]))
+    @test Pioneer.min_quad_fit_points(1.0) == 50     # 32 bins: the floor of 50 applies
+    @test Pioneer.min_quad_fit_points(5.0) == 96
+    @test Pioneer.min_quad_fit_points(25.0) == 416
+    for w in (1.0, 5.0, 25.0)
+        n = Pioneer.min_quad_fit_points(w)
+        fitted, _, _ = Pioneer.fit_quad_model(table(n, w), w)
+        @test all(isfinite, (fitted.al,fitted.ar,fitted.bl,fitted.br))
+    end
+    @test_throws ErrorException Pioneer.fit_quad_model(table(95, 5.0), 5.0)
+end
+
 @testset "Report failure preserves previous output" begin
     mktempdir() do dir
         path = joinpath(dir,"report.pdf")

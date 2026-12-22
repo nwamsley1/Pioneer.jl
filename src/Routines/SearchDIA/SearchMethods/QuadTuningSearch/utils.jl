@@ -1114,7 +1114,7 @@ function plot_sliding_median_smoother(psms::DataFrame, fname::String;
                                        pad::Float64 = 0.5,
                                        quad_model::Union{Nothing, QuadTransmissionModel} = nothing,
                                        initial_model::Union{Nothing, RazoQuadModel} = nothing)
-    n_bins = max(8, ceil(Int, (window_width + 2 * pad) / bin_resolution))
+    n_bins = quad_fit_bins(window_width; bin_resolution, pad)
 
     _fmt_params(m) = isnothing(m) ? "n/a" :
         "al=$(round(m.params.al, digits=2)) ar=$(round(m.params.ar, digits=2)) bl=$(round(m.params.bl, digits=1)) br=$(round(m.params.br, digits=1))"
@@ -1334,12 +1334,28 @@ function _iqr_trimmed_mean(v::AbstractVector{T}) where {T<:AbstractFloat}
     return Float32(s / (q3_idx - q1_idx + 1))
 end
 
+"""
+    quad_fit_bins(window_width; bin_resolution=0.0625, pad=0.5) -> Int
+
+Number of equal-count bins `fit_quad_model` uses: one per `bin_resolution` Da of m/z coverage
+(`window_width + 2pad`), at least 8.
+"""
+quad_fit_bins(window_width::Float64; bin_resolution::Float64 = 0.0625, pad::Float64 = 0.5) =
+    max(8, ceil(Int, (window_width + 2 * pad) / bin_resolution))
+
+"""
+    min_quad_fit_points(window_width) -> Int
+
+Fewest points `fit_quad_model` can use: one per bin, and at least 50. Files with fewer get the
+square fallback model.
+"""
+min_quad_fit_points(window_width::Float64) = max(50, quad_fit_bins(window_width))
+
 function fit_quad_model(psms::DataFrame, window_width::Float64;
                          bin_resolution::Float64 = 0.0625,
                          pad::Float64 = 0.5)
-    # One bin per `bin_resolution` Da of m/z coverage (window_width + 2*pad),
-    # floored at 8. Bins are equal-count chunks (sorted by x0) inside that total.
-    n_bins = max(8, ceil(Int, (window_width + 2 * pad) / bin_resolution))
+    # Bins are equal-count chunks (sorted by x0).
+    n_bins = quad_fit_bins(window_width; bin_resolution, pad)
     sm_x0, sm_x1, sm_yt = equal_count_median(psms; n_bins=n_bins)
     # Clamp bin summaries to |yt| ≤ 3 (natural log; ~20:1 transmission ratio)
     # so extreme tail bins don't drag the fit into unphysical parameters.
