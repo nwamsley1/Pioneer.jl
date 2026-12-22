@@ -169,11 +169,17 @@ function prepare_chronologer_input(
     # Step 3: Assign base_pep_id for peptide tracking (after modifications)
     pep_entries_processed = assign_base_pep_ids!(fasta_entries)
 
+    # Residues kept in place by every shuffle/reversal, so decoys and entrapments keep their target's
+    # cleavage sites (e.g. K, R and P for trypsin): otherwise a 0-missed-cleavage target's decoy can gain
+    # an internal site or start with P
+    cut_fixed = cleavage_fixed_residues(Regex(_params.fasta_digest_params["cleavage_regex"]))
+
     # Step 4: Add entrapment sequences (grouped by base sequence so all mods share the same entrapments)
     entrapment_method = get(_params.fasta_digest_params, "entrapment_method", "shuffle")
     fasta_entries = _bdiag!("chron_add_entrapment", @timed add_entrapment_sequences_grouped(
         fasta_entries,
         UInt8(_params.fasta_digest_params["entrapment_r"]);
+        fixed_chars = cut_fixed,
         entrapment_method = entrapment_method
     ))
 
@@ -187,6 +193,7 @@ function prepare_chronologer_input(
         @user_info "Generating grouped decoy sequences (method=$decoy_method)"
         fasta_entries = _bdiag!("chron_add_decoy", @timed add_decoy_sequences_grouped(
             fasta_entries;
+            fixed_chars = cut_fixed,
             decoy_method = decoy_method
         ))
     end
