@@ -280,12 +280,15 @@ function process_file!(
         razo_initial_model::Union{Nothing, RazoQuadModel} = nothing
         total_psms = DataFrame()
         use_fallback = true
+        min_fit_points = min_quad_fit_points(window_width)
 
         if !converged
             @user_warn "QuadTuning [$file_name]: only $n_collected PSMs collected (target=$target_psms_int, fallback_min=$min_psms_int); using SquareQuadModel fallback"
         else
             total_psms = process_quad_pipeline(initial_psms, spectra, search_context, results, params, ms_file_idx, window_width)
-            if nrow(total_psms) >= 50
+            if nrow(total_psms) < min_fit_points
+                @user_warn "QuadTuning [$file_name]: only $(nrow(total_psms)) usable points from $n_collected charge-2 precursors (the fit needs $min_fit_points); using SquareQuadModel fallback"
+            else
                 fitted_params, initial_params, qc_metrics = fit_quad_model(total_psms, window_width)
                 fitted_model = RazoQuadModel(fitted_params)
                 razo_initial_model = RazoQuadModel(initial_params)
@@ -299,7 +302,7 @@ function process_file!(
         record_calibration_qc!(search_context.calibration_qc, :quadrupole, ms_file_idx,
             assess_calibration_qc(:quadrupole,nrow(total_psms),
                 use_fallback ? (NaN,NaN,NaN,NaN) : qc_metrics;
-                min_support=50, fallback=use_fallback,
+                min_support=min_fit_points, fallback=use_fallback,
                 failed=!use_fallback && !isfinite(qc_metrics[2])))
         if select_calibration_plot!(search_context.calibration_qc, :quadrupole, ms_file_idx)
             render_calibration_safely(search_context, :quadrupole, ms_file_idx) do
