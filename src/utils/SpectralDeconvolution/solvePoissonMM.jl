@@ -104,11 +104,34 @@ function initMu!(μ::Vector{T}, sa::AbstractSparseDesignMatrix{Ti,T}, w::Vector{
 end
 
 """
+    poisson_fisher_L2(Hs, μ, col, x, ε_mu) -> Float64
+
+Fisher-information fallback Σ_i a_ij² / μ_i for column `col`, used when the observed
+Hessian is ~0. Miss rows are not kept in `μ`; their value is exactly a_ij · x.
+"""
+function poisson_fisher_L2(Hs::SparseArrayFused{Ti, T}, μ::Vector{T}, col::Int,
+                           x::T, ε_mu::T) where {Ti<:Integer, T<:AbstractFloat}
+    L2 = 0.0
+    ms = Hs.miss_start[col]
+    @inbounds @fastmath for i in Hs.colptr[col]:(ms - 1)
+        a_ij = Float64(Hs.nzval[i])
+        L2  += a_ij * a_ij / max(Float64(μ[Hs.rowval[i]]), Float64(ε_mu))
+    end
+    @inbounds @fastmath for i in ms:(Hs.colptr[col + 1] - 1)
+        a_ij = Float64(Hs.nzval[i])
+        L2  += a_ij * a_ij / max(a_ij * Float64(x), Float64(ε_mu))
+    end
+    return L2
+end
+
+"""
     solvePoissonMM_fast!(Hs, μ, y, X₁, max_iter_outer,
                           relative_convergence_threshold;
                           max_inner_iter=5)
 
 Optimized Poisson MLE coordinate descent with fused μ-update + derivative computation.
+Miss rows (see `set_miss_starts!`) contribute a constant to each column's gradient and are
+skipped in the inner loops; their μ is brought up to date before returning.
 Returns `(converged::Bool, iterations::Int)` tuple matching `solveOLS!` interface.
 """
 function solvePoissonMM_fast!(Hs::AbstractSparseDesignMatrix{Ti, T},
@@ -141,6 +164,10 @@ function solvePoissonMM_fast!(Hs::AbstractSparseDesignMatrix{Ti, T},
     rowval = Hs.rowval
     nzval  = Hs.nzval
     ncols  = Hs.n
+    # Misses (y = 0, one synthetic row per entry) add exactly a_ij to L1 and nothing to L2,
+    # so their μ is never read: loops below gather/scatter matched entries only.
+    set_miss_starts!(Hs)
+    miss_start = Hs.miss_start
 
     max_weight = T(0)
     # μ floor stays in the storage type (Float32) for clamping
@@ -158,11 +185,17 @@ function solvePoissonMM_fast!(Hs::AbstractSparseDesignMatrix{Ti, T},
 
         for col in 1:ncols
             col_start = colptr[col]
-            col_end   = colptr[col + 1] - 1
+            col_end   = miss_start[col] - 1      # last matched entry
             X_before  = X₁[col]
 
+            # Constant miss contribution to L1
+            miss_L1 = 0.0
+            @inbounds @fastmath for i in miss_start[col]:(colptr[col + 1] - 1)
+                miss_L1 += Float64(nzval[i])
+            end
+
             # ── Initial derivative computation (Float64 accumulators) ──
-            L1 = 0.0
+            L1 = miss_L1
             L2 = 0.0
             @inbounds @fastmath for i in col_start:col_end
                 row   = rowval[i]
@@ -174,11 +207,7 @@ function solvePoissonMM_fast!(Hs::AbstractSparseDesignMatrix{Ti, T},
             end
             # Fisher fallback when observed Hessian ≈ 0 (all y_i = 0 in support)
             if L2 < ε_L
-                @inbounds @fastmath for i in col_start:col_end
-                    a_ij  = Float64(nzval[i])
-                    inv_μ = 1.0 / max(Float64(μ[rowval[i]]), Float64(ε_mu))
-                    L2   += a_ij * a_ij * inv_μ
-                end
+                L2 += poisson_fisher_L2(Hs, μ, col, X₁[col], ε_mu)
             end
 
             # ── Inner Newton iterations ──
@@ -193,7 +222,7 @@ function solvePoissonMM_fast!(Hs::AbstractSparseDesignMatrix{Ti, T},
 
                 if !done && _k < max_inner_iter
                     # ── Fused: update μ + compute next derivatives in one pass ──
-                    L1 = 0.0
+                    L1 = miss_L1
                     L2 = 0.0
                     @inbounds @fastmath for i in col_start:col_end
                         row       = rowval[i]
@@ -205,14 +234,10 @@ function solvePoissonMM_fast!(Hs::AbstractSparseDesignMatrix{Ti, T},
                         L2       += a_ij * a_ij * y_i * inv_μ * inv_μ
                     end
                     if L2 < ε_L
-                        @inbounds @fastmath for i in col_start:col_end
-                            a_ij  = Float64(nzval[i])
-                            inv_μ = 1.0 / max(Float64(μ[rowval[i]]), Float64(ε_mu))
-                            L2   += a_ij * a_ij * inv_μ
-                        end
+                        L2 += poisson_fisher_L2(Hs, μ, col, X₁[col], ε_mu)
                     end
                 else
-                    # ── Just update μ (converged or last inner iteration) ──
+                    # ── Just update μ on matched rows (converged or last inner iteration) ──
                     @inbounds @fastmath for i in col_start:col_end
                         μ[rowval[i]] += nzval[i] * delta
                     end
@@ -249,6 +274,11 @@ function solvePoissonMM_fast!(Hs::AbstractSparseDesignMatrix{Ti, T},
             X₁[j] *= y_scale
         end
         initMu!(μ, Hs, X₁)
+    else
+        # bring the skipped miss rows of μ up to date (μ = A x)
+        @inbounds for col in 1:ncols, i in miss_start[col]:(colptr[col + 1] - 1)
+            μ[rowval[i]] = nzval[i] * X₁[col]
+        end
     end
 
     return (converged, iter)
