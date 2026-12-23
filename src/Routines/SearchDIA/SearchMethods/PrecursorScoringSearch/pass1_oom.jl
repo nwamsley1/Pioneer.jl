@@ -45,21 +45,28 @@ function _count_fold_rows(fold_c::AbstractVector)
     return n0, n1
 end
 
-# Determine which features in `requested` are actually present in the per-file
-# Arrow tables. We trust the first non-empty file's schema (all per-file
-# arrows produced by MainSearch share the same columns). The optional digestion
-# feature gets one lightweight UInt8 scan so full-specific libraries retain the
-# same model matrix they used before the feature existed.
+# Determine which features in `requested` are present in every non-empty per-file
+# Arrow table. Normally all files share the same columns; a feature missing from any
+# file is left out with a warning instead of failing the sample gather with a KeyError.
+# The optional digestion feature gets one lightweight UInt8 scan so full-specific
+# libraries retain the same model matrix they used before the feature existed.
 function _resolve_available_features(file_paths::Vector{String}, requested::Vector{Symbol})
-    available = Symbol[]
+    available = nothing
     for fpath in file_paths
         cols = with_arrow_table(fpath) do tbl
             length(tbl.precursor_idx) == 0 ? nothing : filter(f -> hasproperty(tbl, f), requested)
         end
         cols === nothing && continue
-        available = cols
-        break
+        if available === nothing
+            available = cols
+        else
+            gone = setdiff(available, cols)
+            isempty(gone) || @user_warn "Precursor scoring: $(basename(fpath)) lacks feature(s) $(gone); " *
+                                        "they are left out of the model for all files"
+            available = filter(in(cols), available)
+        end
     end
+    available === nothing && (available = Symbol[])
 
     if :num_enzymatic_termini in available
         first_value = nothing

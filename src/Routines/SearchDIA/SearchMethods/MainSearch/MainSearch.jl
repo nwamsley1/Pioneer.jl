@@ -169,7 +169,7 @@ Rows are ordered by (`precursor_idx`, `scan_idx`), a pair that is unique per row
 fully determined by the data. Sorting by precursor alone kept each precursor's rows in deconvolution
 emit order, which depends on how scans were dealt to threads (and so on the thread count); row
 order reaches the results through LightGBM's positional training sample and best-scan tie-breaks.
-This is also the order the scanning-quad (ZT) path already produces, and the order an on-disk merge
+This is also the order the path already produces, and the order an on-disk merge
 of per-thread runs can reproduce.
 """
 
@@ -289,14 +289,11 @@ function process_file!(
     _diag_live("MainSearch file $ms_file_idx start")
 
     psms = @alloc_bucket "library_search (deconv)" library_search(spectra, search_context, params, ms_file_idx)
-    # Scanning-quad (ZT): library_search already ran the two per-scan passes below on each chunk's
-    # raw per-bin rows, then collapsed them to meta-PSMs (ZT/chunked_main_search.jl).
-    # A file whose PSMs library_search wrote to disk in chunks (ZT, or chunked_main_deconvolution)
-    # already has the two per-scan passes below, run per chunk.
-    # A table library_search built in memory from rounds is also already sorted.
+    # A file whose PSMs library_search wrote to disk in rounds (chunked_main_deconvolution) already
+    # has the two per-scan passes below, run per round. A table library_search built in memory from
+    # rounds is also already sorted.
     in_memory_rounds = main_per_scan_done(search_context, ms_file_idx)
-    zt_collapsed = zt_collapsed_in_search(getZTGeometry(search_context, ms_file_idx)) ||
-                   getZTPsmPartitions(search_context, ms_file_idx) !== nothing || in_memory_rounds
+    per_scan_done = getPsmPartitions(search_context, ms_file_idx) !== nothing || in_memory_rounds
     t_lib_search = time() - t_file_start
 
     # IMPORTANT: the next two steps depend on the deconv output being
@@ -312,7 +309,7 @@ function process_file!(
     # contiguous-by-scan invariant: linear sweep for run boundaries
     # + threaded per-run rank/ratio. ~4× faster than the previous
     # Dict-based version (measured 2026-05-19).
-    t_scan_comp = zt_collapsed ? 0.0 :
+    t_scan_comp = per_scan_done ? 0.0 :
         @elapsed @alloc_bucket "scan_competition_features" add_scan_competition_features!(psms)
 
     # MS1 lookup features (ms1_m0_intensity, ms1_m1_intensity,
@@ -323,7 +320,7 @@ function process_file!(
     # precursor-sorted input. The per-precursor chromatogram-feature passes
     # (ms1_corr_*, frag_*) run later in process_search_results! after the
     # precursor sort, since they group by :precursor_idx.
-    t_ms1 = zt_collapsed ? 0.0 :
+    t_ms1 = per_scan_done ? 0.0 :
         @elapsed @alloc_bucket "ms1_lookup_features" add_ms1_lookup_features!(psms, spectra, search_context, ms_file_idx)
 
     # Sort the deconv-output DataFrame by :precursor_idx once. Downstream
@@ -381,6 +378,17 @@ function _mainsearch_best_in_memory!(
     psms = results.psms[]
     file_name = getParsedFileName(search_context, ms_file_idx)
 
+    # De-summed ZT files are collapsed to one PSM per (precursor, cycle) (ZT/desum_psm_collapse.jl). The Q1
+    # features need the per-slice rows, so they run first; the collapsed table replaces the full one. A file
+    # deconvolved in rounds already had both per round (chunked_main_deconvolution).
+    psm_collapse = desum_psm_collapse_on(spectra)
+    if psm_collapse && nrow(psms) > 0 && !desum_round_done(search_context, ms_file_idx)
+        desum_add_q1_features!(getQuadTransmissionModel(search_context, ms_file_idx), psms, spectra,
+                               search_context, ms_file_idx, bitvec_rank_table)
+        psms = desum_psm_collapse(psms, spectra, search_context, ms_file_idx)
+        results.psms[] = psms
+    end
+
     # Compute prescore features
     t_prepare = @elapsed @alloc_bucket "prepare_psm_features" prepare_psm_features!(psms, params, search_context, ms_file_idx, spectra)
     t_features = time()
@@ -415,7 +423,7 @@ function _mainsearch_best_in_memory!(
     # Only the precursor/window chromatogram features still run here.
     t_ms1 = @elapsed @alloc_bucket "chromatogram_features" add_chromatogram_features!(
         psms,
-        spectra;
+        psm_collapse ? nothing : spectra;     # collapsed de-summed file: one window per precursor
         bitvec_rank_table = bitvec_rank_table,
     )
 
@@ -477,7 +485,7 @@ function _mainsearch_best_in_memory!(
 
     return (
         best_psms = best_psms,
-        # every meta-PSM's final score and label (the global PEP), and the rows the trace
+        # every PSM's final score and label (the global PEP), and the rows the trace
         # features read: here the whole in-memory table
         all_scores = psms[!, :lgbm_score],
         all_targets = psms[!, :target],
@@ -505,15 +513,18 @@ function process_search_results!(
     center_mzs = getCenterMzs(spectra)
     isolation_widths = getIsolationWidthMzs(spectra)
     bitvec_rank_table = getBitVecExcessRanks(search_context, Int64(ms_file_idx))
+    # The windows rows are grouped by (one constant window on a collapsed de-summed file); the real ones still
+    # give each best PSM its transmitted fraction.
+    group_center_mzs, group_isolation_widths = desum_psm_windows(spectra, center_mzs, isolation_widths)
 
-    # Scanning-quad files searched in more than one chunk keep their meta-PSMs on disk, merged into
-    # precursor-complete files, and are scored file by file (ZT/partitioned_scoring.jl).
-    zt_parts = getZTPsmPartitions(search_context, ms_file_idx)
+    # Files searched in rounds whose PSMs went to disk: merged into precursor-complete files and
+    # scored file by file (ZT/partitioned_scoring.jl).
+    zt_parts = getPsmPartitions(search_context, ms_file_idx)
     stage = zt_parts === nothing ?
         _mainsearch_best_in_memory!(results, params, search_context, ms_file_idx, spectra,
-                                    center_mzs, isolation_widths, bitvec_rank_table) :
-        zt_mainsearch_best_partitioned!(zt_parts, results, params, search_context, ms_file_idx,
-                                        spectra, center_mzs, isolation_widths, bitvec_rank_table)
+                                    group_center_mzs, group_isolation_widths, bitvec_rank_table) :
+        mainsearch_best_partitioned!(zt_parts, results, params, search_context, ms_file_idx,
+                                        spectra, group_center_mzs, group_isolation_widths, bitvec_rank_table)
     stage === nothing && return nothing
     best_psms = stage.best_psms
     n_total_psms = stage.n_total_psms
@@ -626,8 +637,8 @@ function process_search_results!(
         trace_psms,
         trace_mask;
         bitvec_rank_table = bitvec_rank_table,
-        center_mzs = center_mzs,
-        isolation_widths = isolation_widths,
+        center_mzs = group_center_mzs,
+        isolation_widths = group_isolation_widths,
         pep_values = trace_pep_values,
     )
     trace_psms = nothing; stage.cleanup()

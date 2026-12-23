@@ -164,6 +164,52 @@ function drop_not_searchable(paths::AbstractVector{<:AbstractString})
     return keep
 end
 
+"""
+    warn_sciex_mzml(paths) -> Vector{String}
+
+One warning (`sciex_mzml_warning`) for the `.arrow` files that convertMzML labelled as SCIEX runs from mzML
+(`source_vendor = sciex`, `source_format = mzML`). `.arrow` files from older converters carry no label and are not
+reported. Returns the run names warned about.
+"""
+function warn_sciex_mzml(paths::AbstractVector{<:AbstractString})
+    names = String[]
+    for path in paths
+        (isfile(path) && endswith(lowercase(path), ".arrow")) || continue
+        meta = try
+            Arrow.getmetadata(Arrow.Table(path))
+        catch
+            nothing
+        end
+        meta === nothing && continue
+        lowercase(get(meta, "source_vendor", "")) == "sciex" && lowercase(get(meta, "source_format", "")) == "mzml" &&
+            push!(names, splitext(basename(path))[1])
+    end
+    isempty(names) || @user_warn sciex_mzml_warning(names)
+    return names
+end
+
+"""
+    refuse_summed_zt(paths)
+
+Stop the search if any `.scxs` / `.arrow` file is a summed ZT Scan DIA conversion (`acquisition_type = zt_scan_dia`,
+written by convertSciex before ZT runs were de-summed). Pioneer no longer has a search path for summed ZT spectra;
+searched as ordinary DIA they would give poor results, so the user is told to convert the `.wiff` again.
+"""
+function refuse_summed_zt(paths::AbstractVector{<:AbstractString})
+    names = String[]
+    for path in paths
+        ext = lowercase(splitext(rstrip(path, '/'))[2])
+        (ispath(path) && ext in (".scxs", ".arrow")) || continue
+        meta = getAcquisitionMetadata(loadMassSpecData(path))
+        meta !== nothing && get(meta, "acquisition_type", "") == "zt_scan_dia" && push!(names, basename(path))
+    end
+    isempty(names) && return nothing
+    shown = join(first(names, 5), ", ") * (length(names) > 5 ? " and $(length(names) - 5) more" : "")
+    error("$(length(names)) file(s) are summed ZT Scan DIA conversions ($shown), which this version of Pioneer " *
+          "cannot search. Convert the .wiff + .wiff.scan files again with convertSciex: ZT Scan DIA runs are now " *
+          "de-summed (written as <name>.ztd.scxs).")
+end
+
 """Configured `search.acquisition_mode`: `auto` (default; per file, from the label or the data), `dda` or `dia`."""
 function configured_acquisition_mode(params)
     s = params.search
@@ -178,7 +224,7 @@ end
 
 Decide every file's acquisition mode before the search (`dda_files`): `search.acquisition_mode` when set to dda/dia, else
 the converter label or the data rule per file.
-Scanning-quad (ZT) files are DIA. `targeted` files are searched as DDA, with a warning. `unknown` files (too little
+De-summed ZT Scan DIA files are DIA. `targeted` files are searched as DDA, with a warning. `unknown` files (too little
 data to classify, e.g. near-empty runs) follow the classified files of the search, or DIA when there are none. A search
 mixing DDA and DIA files is refused: they are quantified and scored differently.
 """
@@ -192,7 +238,7 @@ function detect_acquisition_modes!(search_context::SearchContext, params)
             mode, why = configured, "set by search.acquisition_mode"
         else
             spectra = loadMassSpecData(path)
-            mode, why = zt_mode(spectra) ? ("dia", "scanning-quad (ZT) acquisition") : file_acquisition_mode(spectra)
+            mode, why = desum_dia_mode(spectra) ? ("dia", "de-summed ZT Scan, searched as DIA") : file_acquisition_mode(spectra)
         end
         modes[i] = mode
         @user_info "Acquisition mode $(uppercase(mode)): $name ($why)"

@@ -45,6 +45,8 @@ Bruker data must be searched with a library built with the **Bruker timsTOF libr
 
 `.wiff2` files are not supported; convert them to mzML with msConvert and use **Convert** with the mzML format.
 
+ZT Scan DIA runs are recognised automatically, run by run, and de-summed during conversion (written as `<name>.ztd.scxs`); no setting is needed. Convert SCIEX data from the `.wiff` + `.wiff.scan` whenever you have them, not from mzML: SCIEX runs searched from mzML give fewer identifications than the same runs converted from the vendor files. mzML files from SCIEX are still converted and searched, with a warning. ZT Scan DIA runs are affected most: msConvert output cannot be de-summed, so both results and search times are sub-optimal.
+
 ## Other Instruments
 
 Centroided `.mzML` files from other instruments can be converted with **Convert** (`pioneer convert-mzml`).

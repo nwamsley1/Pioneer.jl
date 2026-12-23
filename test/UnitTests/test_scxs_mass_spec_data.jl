@@ -73,14 +73,21 @@ end
         @test_throws BoundsError getPeaks!(buf, d, 5)
         @test_throws ErrorException getMzArray(d, 1)
 
-        # acquisition metadata from meta.json decides ZT mode, as the Arrow schema metadata does for .arrow
-        @test Pioneer.getAcquisitionMetadata(d)["bin_scale"] == "4" && !Pioneer.zt_mode(d)
-        zt = loadMassSpecData(write_test_scxs(joinpath(mktempdir(), "r.zt.scxs"), scans;
-            extra_meta = ", \"acquisition_type\": \"zt_scan_dia\", \"q1_bin_step_mz\": \"1.0221\""))
-        @test Pioneer.zt_mode(zt) && Pioneer.getAcquisitionMetadata(zt)["q1_bin_step_mz"] == "1.0221"
-        sw = loadMassSpecData(write_test_scxs(joinpath(mktempdir(), "s.scxs"), scans;
-            extra_meta = ", \"acquisition_type\": \"swath\""))
-        @test !Pioneer.zt_mode(sw)
+        # acquisition metadata from meta.json decides the de-summed ZT mode, as the Arrow schema metadata does
+        # for .arrow; summed ZT conversions (older convertSciex) are refused by the search
+        @test Pioneer.getAcquisitionMetadata(d)["bin_scale"] == "4" && !Pioneer.desum_dia_mode(d)
+        ztd = loadMassSpecData(write_test_scxs(joinpath(mktempdir(), "r.ztd.scxs"), scans;
+            extra_meta = ", \"acquisition_type\": \"zt_scan_dia_desummed\""))
+        @test Pioneer.desum_dia_mode(ztd)
+        zt_path = write_test_scxs(joinpath(mktempdir(), "r.zt.scxs"), scans;
+            extra_meta = ", \"acquisition_type\": \"zt_scan_dia\", \"q1_bin_step_mz\": \"1.0221\"")
+        zt = loadMassSpecData(zt_path)
+        @test !Pioneer.desum_dia_mode(zt) && Pioneer.getAcquisitionMetadata(zt)["q1_bin_step_mz"] == "1.0221"
+        @test_throws ErrorException Pioneer.refuse_summed_zt([zt_path])
+        sw_path = write_test_scxs(joinpath(mktempdir(), "s.scxs"), scans;
+            extra_meta = ", \"acquisition_type\": \"swath\"")
+        @test !Pioneer.desum_dia_mode(loadMassSpecData(sw_path))
+        @test Pioneer.refuse_summed_zt([sw_path]) === nothing
     end
 
     dir = get(ENV, "PIONEER_TEST_SCXS", "")

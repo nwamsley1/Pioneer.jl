@@ -10,17 +10,29 @@
 const CONVERT_SCIEX_APP_NAME = "convertSciex"
 
 """
+Centroid smoothing sigma for de-summed ZT runs, in steps of 8 raw TOF units (one step is a fixed slice of flight
+time, identical on every file measured: 13.8 ppm at m/z 200, 6.2 ppm at m/z 1000). One value for every ZT method:
+a sweep of 1.0-3.0 on 2, 5 and 10 Da was flat at 2.0-2.5 for all three, and 2.5 gave the most IDs overall.
+(Non-de-summed runs keep SciexWiff's default.)
+"""
+const ZT_DESUM_SIGMA = 2.5
+
+"""
     convertSciex(path; output_dir = "", zt_scan = nothing) -> Vector{String}
 
 Convert SCIEX `.wiff` + `.wiff.scan` runs to `.scxs` runs for SearchDIA. `path` is one `.wiff` file or a folder
 containing them; each `X.wiff` needs its `X.wiff.scan` (or `X.scan`) beside it. Each run becomes
 `<output_dir>/<name>.scxs`; `output_dir` defaults to `scxs_out` next to the input. `.wiff2`-only runs are not
-supported (the `.wiff2` format is encrypted); convert those with msConvert and `convertMzML`. Uses SciexWiff's
-default centroiding. Returns the `.scxs` paths.
+supported (the `.wiff2` format is encrypted); convert those with msConvert and `convertMzML`. Returns the `.scxs`
+paths.
 
-`zt_scan`: whether the batch is ZT Scan DIA. The `.wiff` does not record the scan mode, so it is always asked:
-`nothing` prompts on an interactive terminal (default No) and is an error otherwise. ZT runs are written as
-`<name>.zt.scxs` with `acquisition_type = zt_scan_dia` in their metadata.
+ZT Scan DIA is detected per run from the data (`SciexWiff.detect_zt`: its MS2 spectra are moving sums over Q1, so
+ions repeat exactly from one MS2 scan to the next). ZT runs are de-summed and written as `<name>.ztd.scxs`
+(`acquisition_type = zt_scan_dia_desummed`), which SearchDIA searches as overlapping DIA; other runs as
+`<name>.scxs`. The detection evidence is printed and stored in each run's metadata (`zt_detect_*`).
+
+Advanced overrides, rarely needed: `zt_scan = true / false` forces every run to be treated as ZT / not ZT (a
+warning is printed for runs where the detection disagrees).
 """
 function convertSciex(path::AbstractString; output_dir::AbstractString = "",
                       zt_scan::Union{Nothing, Bool} = nothing)
@@ -34,43 +46,56 @@ function convertSciex(path::AbstractString; output_dir::AbstractString = "",
         throw(ArgumentError("$path is not a SCIEX .wiff file or a folder containing them"))
     end
     isempty(runs) && throw(ArgumentError("No SCIEX .wiff files in $path"))
-    zt = zt_scan === nothing ? ask_zt_scan() : zt_scan
     out = isempty(output_dir) ? joinpath(is_wiff(src) ? dirname(src) : src, "scxs_out") : expanduser(String(output_dir))
     mkpath(out)
 
     println("$(CONVERT_SCIEX_APP_NAME) $(get_pioneer_version())")
     println("Input : $(length(runs)) .wiff file$(length(runs) == 1 ? "" : "s") from $src")
     println("Output: $out  (threads: $(Threads.nthreads()))")
-    println("Mode  : ", zt ? "ZT Scan DIA (runs written as <name>.zt.scxs)" : "SWATH / stepped DIA")
-    params = SciexWiff.ConvertParams(format = :scxs, zt_scan = zt)
+    zt_scan === nothing ||
+        println("Mode  : forced ", zt_scan ? "ZT Scan DIA" : "not ZT Scan DIA", " for every run (override)")
     written = String[]
     for (i, w) in enumerate(runs)
         name = splitext(basename(w))[1]
         println("\n[$i/$(length(runs))] $name")
-        t = @elapsed paths = SciexWiff.convert_run(w, out; params = params, name = name)
+        t = @elapsed begin
+            t0 = time()
+            run = SciexWiff.WiffRun(w)            # opened once, for detection and conversion
+            params = sciex_run_params(run, name; zt_scan = zt_scan)
+            paths = SciexWiff.convert_run(run, out; params = params, name = name, t_start = t0)
+        end
         push!(written, paths.scxs)
-        println("[$i/$(length(runs))] $name done in $(round(t; digits = 1)) s")
+        println("[$i/$(length(runs))] $name -> $(basename(paths.scxs)) in $(round(t; digits = 1)) s")
     end
     return written
 end
 
 """
-    ask_zt_scan(; input = stdin, output = stdout, interactive = input isa Base.TTY) -> Bool
+    sciex_run_params(run, name; zt_scan = nothing) -> SciexWiff.ConvertParams
 
-Ask whether the batch being converted is ZT Scan DIA (default No). The `.wiff` does not record the scan mode,
-so SCIEX conversion always asks; without an interactive terminal pass `--zt` / `--no-zt` (CLI) or `zt_scan`.
+Detect whether one run is ZT Scan DIA, print the decision with its evidence, and return its conversion settings.
+ZT runs are de-summed (vendor/SciexWiff/Desum.jl): every MS2 spectrum becomes the ions of its own Q1 step,
+neighbouring steps are merged (1,2,1)/4 and every other one kept, and the run is written as ordinary overlapping
+DIA windows (<name>.ztd.scxs) at the transmission measured on the run itself.
 """
-function ask_zt_scan(; input::IO = stdin, output::IO = stdout, interactive::Bool = input isa Base.TTY)
-    interactive || throw(ArgumentError(
-        "Is this batch ZT Scan DIA data? No terminal to ask: pass --zt or --no-zt " *
-        "(or zt_scan = true / false to convertSciex)"))
-    while true
-        print(output, "Is this batch ZT Scan DIA data? [y/N] "); flush(output)
-        a = lowercase(strip(readline(input)))
-        a in ("", "n", "no") && return false
-        a in ("y", "yes") && return true
-        println(output, "Please answer y or n.")
+sciex_run_params(wiff::AbstractString, name::AbstractString; zt_scan::Union{Nothing, Bool} = nothing) =
+    sciex_run_params(SciexWiff.WiffRun(wiff), name; zt_scan = zt_scan)
+
+function sciex_run_params(run::SciexWiff.WiffRun, name::AbstractString; zt_scan::Union{Nothing, Bool} = nothing)
+    d = SciexWiff.detect_zt(run)
+    ev = @sprintf("%.1f %% of MS2 points repeat exactly in the next scan; ZT from %.0f %%, chance level here %.1f %%",
+                  100 * d.repeat_share, 100 * SciexWiff.ZT_REPEAT_THRESHOLD, 100 * d.chance_share)
+    zt = zt_scan === nothing ? d.zt : zt_scan
+    if zt_scan !== nothing && zt_scan != d.zt
+        @warn "$name: forced $(zt_scan ? "ZT Scan DIA" : "not ZT Scan DIA"), but the data look " *
+              "$(d.zt ? "like ZT Scan DIA" : "not ZT Scan DIA") ($ev). Following the override."
     end
+    println("Mode  : ", zt ? "ZT Scan DIA, de-summed" : "SWATH / stepped DIA",
+            zt_scan === nothing ? " (detected: $ev)" : " (override; $ev)")
+    centroid = zt ? SciexWiff.CentroidParams(min_bins = 1, sigma = ZT_DESUM_SIGMA) : SciexWiff.CentroidParams()
+    SciexWiff.ConvertParams(format = :scxs, zt_scan = zt, centroid = centroid,
+                            zt_source = zt_scan === nothing ? "detected" : "user",
+                            zt_detection = SciexWiff.zt_detection_metadata(d))
 end
 
 function show_convert_sciex_help(io::IO = stdout)
@@ -83,11 +108,14 @@ function show_convert_sciex_help(io::IO = stdout)
     println(io)
     println(io, "Options:")
     println(io, "  -o, --output-dir <path>   Output directory for .scxs runs (default: <input_dir>/scxs_out)")
-    println(io, "      --zt                  The runs are ZT Scan DIA (written as <name>.zt.scxs)")
-    println(io, "      --no-zt               The runs are not ZT Scan DIA (SWATH / stepped DIA)")
-    println(io, "                            Without either, you are asked (default No); required when not on a terminal")
     println(io, "      --version             Show version information")
     println(io, "  -h, --help                Show help information")
+    println(io)
+    println(io, "ZT Scan DIA runs are detected automatically, run by run, and de-summed (written as <name>.ztd.scxs).")
+    println(io)
+    println(io, "Advanced (overrides the detection; rarely needed):")
+    println(io, "      --zt                  Treat every run as ZT Scan DIA")
+    println(io, "      --no-zt               Treat every run as SWATH / stepped DIA")
 end
 
 # Entry point for PackageCompiler

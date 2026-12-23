@@ -1,3 +1,9 @@
+// ©2026 Washington University
+//
+// This file is part of Pioneer.jl and is licensed under the
+// Washington University non-commercial research license.
+// See the LICENSE file in the project root for full terms.
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { BuildSpecLibForm } from './components/BuildSpecLibForm'
@@ -342,6 +348,8 @@ export default function App() {
   const [overwriteOpen, setOverwriteOpen] = useState(false)
   /** MS data or library paths on a mechanical/optical drive, shown before a search starts. */
   const [slowStorage, setSlowStorage] = useState<backend.StorageInfo[] | null>(null)
+  /** SCIEX inputs that come from mzML, found when Run was pressed: shown in a warning before the run starts. */
+  const [sciexMzml, setSciexMzml] = useState<string[] | null>(null)
 
   const [pathInfos, setPathInfos] = useState<Record<string, PathInfo>>({})
   /** What the selected .poin records about itself, or null when there is none. */
@@ -1174,6 +1182,7 @@ export default function App() {
     const picked = await backend.pickFiles('Choose the files to convert', 'MS data', [
       'raw',
       'mzML',
+      'wiff',
     ])
     if (picked.length === 0) return
     setConvert((p) => {
@@ -1497,7 +1506,7 @@ export default function App() {
                         groupParams(
                           convert,
                           g,
-                          `<${g.files.length} staged .mzML file${g.files.length > 1 ? 's' : ''}>`,
+                          `<${g.files.length} staged ${g.format === 'sciex' ? '.wiff' : '.mzML'} file${g.files.length > 1 ? 's' : ''}>`,
                         ),
                       ),
                 )
@@ -1755,7 +1764,7 @@ export default function App() {
     setRunError(failure)
   }
 
-  const run = (skipOverwriteCheck = false, skipStorageCheck = false) => {
+  const run = (skipOverwriteCheck = false, skipStorageCheck = false, skipSciexCheck = false) => {
     if (pioneerError) {
       setRunError(pioneerError)
       return
@@ -1790,6 +1799,28 @@ export default function App() {
       setOverwriteOpen(true)
       return
     }
+    // SCIEX data from mzML: msConvert output cannot be de-summed, so ZT Scan DIA runs from it give sub-optimal results
+    // and search times. Pioneer logs this too, but a log line is easily missed: ask first. Convert: the .mzML inputs;
+    // search: .arrow files convertMzML labelled as SCIEX from mzML.
+    if (!skipSciexCheck && (isConvert || isSearch)) {
+      const inputs = isConvert
+        ? convert.inputMode === 'files'
+          ? convert.inputFiles.filter((f) => /\.mzml$/i.test(f.trim()))
+          : convert.format === 'mzml'
+            ? [convert.input]
+            : []
+        : search.msDataMode === 'files'
+          ? search.msDataFiles
+          : [search.msData]
+      const wanted = inputs.filter((p) => p.trim())
+      if (wanted.length > 0) {
+        void backend.sciexMzmlInputs(wanted).then((hits) => {
+          if (hits.length > 0) setSciexMzml(hits)
+          else run(skipOverwriteCheck, skipStorageCheck, true)
+        })
+        return
+      }
+    }
     // A search reads its MS data out of order, which a mechanical or optical drive
     // turns into a seek per read: ask before starting one there. Anything the check
     // cannot classify is let through.
@@ -1798,7 +1829,7 @@ export default function App() {
       void backend.storageKinds([...msPaths, search.library, search.results].filter((p) => p.trim())).then((infos) => {
         const slow = infos.filter((i) => i.kind === 'hdd' || i.kind === 'optical' || i.kind === 'network')
         if (slow.length > 0) setSlowStorage(slow)
-        else run(true, true)
+        else run(true, true, true)
       })
       return
     }
@@ -1893,7 +1924,7 @@ export default function App() {
 
   // ---- keyboard ----------------------------------------------------------
 
-  const anyModalOpen = jsonOpen || commandOpen || loadOpen || overwriteOpen || uninstallOpen || !!jobConfirm || !!slowStorage
+  const anyModalOpen = jsonOpen || commandOpen || loadOpen || overwriteOpen || uninstallOpen || !!jobConfirm || !!slowStorage || !!sciexMzml
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -2313,6 +2344,28 @@ export default function App() {
           />
         )}
 
+        {sciexMzml && (
+          <ConfirmDialog
+            tone="warning"
+            title="SCIEX data from mzML"
+            body={
+              `${sciexMzml.length} ${isSearch ? 'run' : 'file'}${sciexMzml.length > 1 ? 's' : ''} came from SCIEX vendor ` +
+              'files through mzML. SCIEX data searched from mzML gives fewer identifications than the same runs ' +
+              'converted from the vendor files: if you have the original .wiff + .wiff.scan files, convert those ' +
+              'instead (Convert, SCIEX .wiff). ZT Scan DIA runs are affected most: their spectra can only be ' +
+              'de-summed from the vendor files, so from mzML both results and search times are sub-optimal.'
+            }
+            detail={sciexMzml.join('\n')}
+            dismissLabel="Cancel"
+            confirmLabel={isSearch ? 'Search anyway' : 'Convert anyway'}
+            onDismiss={() => setSciexMzml(null)}
+            onConfirm={() => {
+              setSciexMzml(null)
+              run(true, false, true)
+            }}
+          />
+        )}
+
         {slowStorage && (
           <ConfirmDialog
             tone="warning"
@@ -2338,7 +2391,7 @@ export default function App() {
             onDismiss={() => setSlowStorage(null)}
             onConfirm={() => {
               setSlowStorage(null)
-              run(true, true)
+              run(true, true, true)
             }}
           />
         )}

@@ -32,7 +32,7 @@ function post_design_matrix!(search_data::SearchDataStructures,
         params.deconvolution_solver,
         Hs, getResiduals(search_data), weights, getColNorm2(search_data),
         getMu(search_data), getObserved(search_data),
-        params.max_iter_outer, deconv_tol(search_data, params.max_diff)))
+        params.max_iter_outer, params.max_diff))
     if converged
         update_precursor_weights!(getIdToCol(search_data), weights, getPrecursorWeights(search_data))
         zero_negligible_weights!(weights, Hs.n)
@@ -835,7 +835,7 @@ function _quad_process_scan!(
         getMu(search_data),
         getObserved(search_data),
         params.max_iter_outer,
-        deconv_tol(search_data, params.max_diff))
+        params.max_diff)
 
     # Record results (reads Hs.colptr + matched_at(Hs, j) per column).
     _quad_record_scan_results!(
@@ -1168,6 +1168,49 @@ end
 
 
 """
+Fit window for de-summed ZT files: tuning points up to this many Da beyond the written window edge, on both sides.
+The written window of a de-summed slice is its measured FWHM, so its edges need sampling well past half maximum;
+develop's asymmetric limits (C13/4 + 0.1 above, C13/2 + 0.1 below) left the high edge nearly unsampled.
+"""
+const DESUM_QT_FIT_REACH = 1.0f0
+
+"""
+    get_scan_to_prec_idx_slices(scan_idxs, prec_idxs, prec_mzs, spectra) -> Dictionary{UInt32, Vector{UInt32}}
+
+Quad tuning scans for de-summed ZT files: each tuning precursor is measured in every MS2 scan of its own cycle whose
+centre lies within one isolation width (half-width + half-width) of the precursor m/z, instead of its best scan plus
+the two non-overlapping neighbours (`get_scan_to_prec_idx`). De-summed slices overlap heavily, and the neighbour rule
+left the transmission edges almost unsampled.
+"""
+function get_scan_to_prec_idx_slices(scan_idxs::AbstractVector{UInt32}, prec_idxs::AbstractVector{UInt32},
+                                     prec_mzs::AbstractVector{<:AbstractFloat}, spectra::MassSpecData)
+    out = Dictionary{UInt32, Vector{UInt32}}()
+    centers = getCenterMzs(spectra); widths = getIsolationWidthMzs(spectra); orders = getMsOrders(spectra)
+    n = length(centers)
+    for i in eachindex(scan_idxs)
+        s0 = Int(scan_idxs[i]); pid = prec_idxs[i]; mz = Float32(prec_mzs[pid])
+        hw = Float32(coalesce(widths[s0], 0f0)) / 2
+        lim = hw + hw
+        for dir in (-1, 1)          # separate loops: `break` in `for a in A, b in B` would end both directions
+            for k in (dir == 1 ? 1 : 0):100000
+                s = s0 + dir * k
+                (1 <= s <= n) || break
+                orders[s] == 2 || break                     # MS1 = cycle boundary
+                c = centers[s]; ismissing(c) && continue
+                d = mz - Float32(c)
+                # slices are ordered by Q1 centre within a cycle: stop once past the reach on this side
+                if abs(d) <= lim
+                    haskey(out, UInt32(s)) ? push!(out[UInt32(s)], pid) : insert!(out, UInt32(s), [pid])
+                elseif (dir == 1 && d < -lim) || (dir == -1 && d > lim)
+                    break
+                end
+            end
+        end
+    end
+    return out
+end
+
+"""
     process_quad_pipeline(initial_psms::DataFrame,
                          spectra::MassSpecData,
                          search_context::SearchContext,
@@ -1206,12 +1249,19 @@ function process_quad_pipeline(
     window_width::Float64
 )::DataFrame
 
-    scan_idx_to_prec_idx = get_scan_to_prec_idx(
-        UInt32.(initial_psms[!, :scan_idx]),
-        UInt32.(initial_psms[!, :precursor_idx]),
-        getCenterMzs(spectra),
-        getIsolationWidthMzs(spectra)
-    )
+    desum = desum_dia_mode(spectra)
+    scan_idx_to_prec_idx = if desum
+        get_scan_to_prec_idx_slices(
+            UInt32.(initial_psms[!, :scan_idx]), UInt32.(initial_psms[!, :precursor_idx]),
+            getMz(getPrecursors(getSpecLib(search_context))), spectra)
+    else
+        get_scan_to_prec_idx(
+            UInt32.(initial_psms[!, :scan_idx]),
+            UInt32.(initial_psms[!, :precursor_idx]),
+            getCenterMzs(spectra),
+            getIsolationWidthMzs(spectra)
+        )
+    end
 
     quad_psms = perform_quad_transmission_search(
         spectra,
@@ -1260,6 +1310,10 @@ function process_quad_pipeline(
     for i in range(1, size(processed_psms, 1))
         x0 = processed_psms[i,:x0]::Float32
         hw = processed_psms[i,:half_width_mz]::Float32
+        if desum        # de-summed ZT: the same reach on both sides (DESUM_QT_FIT_REACH)
+            keep_data[i] = abs(x0) - hw < DESUM_QT_FIT_REACH
+            continue
+        end
         if x0 > zero(Float32)
             if (x0 - hw) < (C13_C12_MASS_DIFF/4 + 0.1)
                 keep_data[i] = true

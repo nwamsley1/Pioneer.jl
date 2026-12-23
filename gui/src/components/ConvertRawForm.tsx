@@ -1,3 +1,9 @@
+// ©2026 Washington University
+//
+// This file is part of Pioneer.jl and is licensed under the
+// Washington University non-commercial research license.
+// See the LICENSE file in the project root for full terms.
+
 /** The ConvertRAW page.
  *
  *  Adapted rather than ported: the design shows a file / file-list / folder
@@ -67,7 +73,9 @@ function FormatTag({ format }: { format: ConvertFormat | null }) {
       ? ['RAW', '#1B4B7A', '#E6F0F9']
       : format === 'mzml'
         ? ['mzML', '#3B5A1B', '#EDF5E3']
-        : ['?', '#8A2B22', '#FBE9E7']
+        : format === 'sciex'
+          ? ['SCIEX', '#5B2C83', '#F1E9F8']
+          : ['?', '#8A2B22', '#FBE9E7']
   return (
     <span
       style={{
@@ -108,7 +116,7 @@ function ConvertFileList({
   onClear: () => void
 }) {
   const summary = groups
-    .map((g) => `${g.files.length} ${g.format === 'raw' ? '.raw' : '.mzML'}`)
+    .map((g) => `${g.files.length} ${g.format === 'raw' ? '.raw' : g.format === 'sciex' ? '.wiff' : '.mzML'}`)
     .join(' and ')
   return (
     <div data-key="convertInput">
@@ -206,10 +214,10 @@ function ConvertFileList({
         )}
         <span style={{ fontSize: 11.5, color: '#98A2B3' }}>
           {unreadable.length
-            ? `${unreadable.length} file${unreadable.length > 1 ? 's' : ''} neither converter reads.`
+            ? `${unreadable.length} file${unreadable.length > 1 ? 's' : ''} no converter reads.`
             : files.length
               ? `${summary}: ${groups.length} run${groups.length > 1 ? 's' : ''}.`
-              : 'Pick .raw or .mzML files. Mixing them is fine.'}
+              : 'Pick .raw, .mzML or SCIEX .wiff files. Mixing them is fine.'}
         </span>
       </div>
     </div>
@@ -236,9 +244,12 @@ export function ConvertRawForm({
   const isMzml = !byFiles && params.format === 'mzml'
   const isBruker = !byFiles && params.format === 'bruker'
   const isSciex = !byFiles && params.format === 'sciex'
-  // Bruker (.d folders) and SCIEX (.wiff + .wiff.scan pairs) are converted per folder or per run, never from a list.
-  const folderOnly = isBruker || isSciex
+  // Bruker runs are .d folders, which a file list cannot hold, so Bruker is folder-only. A SCIEX .wiff can be in
+  // the list: its .wiff.scan is staged with it.
+  const folderOnly = isBruker
   const groups = convertGroups(params.inputFiles)
+  const listHasWiff = byFiles && groups.some((g) => g.format === 'sciex')
+  const sciexOptions = isSciex || listHasWiff
   const unreadable = params.inputFiles.filter((f) => formatOfFile(f) === null)
 
   // In list mode the converters are handed a staging folder under the system
@@ -262,10 +273,12 @@ export function ConvertRawForm({
         <p style={{ margin: '0 0 14px', fontSize: 12.5, color: '#667085', lineHeight: 1.5 }}>
           {byFiles ? (
             <>
-              Convert <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.raw</code> and{' '}
-              <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.mzML</code> files to
-              Arrow, which is what Pioneer searches. The list can mix the two. Each format goes to
-              its own converter, as its own run.
+              Convert <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.raw</code>,{' '}
+              <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.mzML</code> and SCIEX{' '}
+              <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.wiff</code> files for
+              Pioneer. The list can mix them. Each format goes to its own converter, as its own run;
+              a <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.wiff</code> needs its{' '}
+              <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.wiff.scan</code> beside it.
             </>
           ) : isBruker ? (
             <>
@@ -277,13 +290,14 @@ export function ConvertRawForm({
             </>
           ) : isSciex ? (
             <>
-              Convert SCIEX SWATH{' '}
+              Convert SCIEX SWATH / ZT Scan DIA{' '}
               <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.wiff</code> runs (each
               with its{' '}
               <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.wiff.scan</code> beside it)
               to{' '}
               <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.scxs</code> runs, which
-              Pioneer searches directly. Runs that have only a{' '}
+              Pioneer searches directly. ZT Scan DIA runs are recognised automatically and
+              de-summed. Runs that have only a{' '}
               <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.wiff2</code> are not
               supported; convert those to mzML with msConvert.
             </>
@@ -292,7 +306,12 @@ export function ConvertRawForm({
               Convert <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.mzML</code>{' '}
               files to Arrow, which is what Pioneer searches. Runs Pioneer&rsquo;s own converter, so
               it works on any platform. The data must be centroided. Profile-mode spectra are
-              skipped.
+              skipped. SCIEX data from mzML gives fewer identifications than the same runs from the
+              vendor files: if you have the original{' '}
+              <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.wiff</code> +{' '}
+              <code style={{ fontFamily: "'IBM Plex Mono'", fontSize: 12 }}>.wiff.scan</code>, convert
+              those with the SCIEX option instead. ZT Scan DIA runs are affected most, since only the
+              vendor files can be de-summed.
             </>
           ) : null}
         </p>
@@ -332,8 +351,7 @@ export function ConvertRawForm({
 
         <label style={LABEL}>Input</label>
         {/* A .d bundle is a folder, which the file list cannot hold, so Bruker is
-            folder-only: the folder can be one .d or a folder of them. SCIEX is too: a
-            .wiff needs its .wiff.scan beside it, which a staged file list would not carry. */}
+            folder-only: the folder can be one .d or a folder of them. */}
         <div style={{ ...SEG_TRACK, marginBottom: 12, display: folderOnly ? 'none' : undefined }}>
           <button
             type="button"
@@ -393,27 +411,6 @@ export function ConvertRawForm({
             </div>
           )}
         </div>
-        {isSciex && (
-          <div data-key="convertZtScan" style={{ marginTop: 14 }}>
-            {/* The .wiff does not record the scan mode, so this is always asked and has no preset answer. */}
-            <label style={LABEL}>Are these runs ZT Scan DIA?</label>
-            <div style={SEG_TRACK}>
-              <button type="button" onClick={() => onParam('ztScan', 'no')} style={seg(params.ztScan === 'no')}>
-                No (SWATH / stepped DIA, usual)
-              </button>
-              <button type="button" onClick={() => onParam('ztScan', 'yes')} style={seg(params.ztScan === 'yes')}>
-                Yes (ZT Scan DIA)
-              </button>
-            </div>
-            <div style={noteStyle({ level: params.ztScan ? '' : 'warn', msg: '' })}>
-              {params.ztScan === 'yes'
-                ? 'Runs are written as <name>.zt.scxs and marked as ZT Scan DIA.'
-                : params.ztScan === 'no'
-                  ? 'Runs are written as <name>.scxs.'
-                  : 'Choose one: the .wiff file does not say which it is.'}
-            </div>
-          </div>
-        )}
         {inputNote.msg && (
           <div style={noteStyle(inputNote)}>
             {inputNote.level ? '\u26a0  ' : ''}
@@ -536,9 +533,26 @@ export function ConvertRawForm({
               <div style={{ marginTop: 16, fontSize: 11.5, color: '#98A2B3', lineHeight: 1.5 }}>
                 None. Slicing uses the settings Pioneer&rsquo;s timsTOF search was validated with.
               </div>
-            ) : isSciex ? (
-              <div style={{ marginTop: 16, fontSize: 11.5, color: '#98A2B3', lineHeight: 1.5 }}>
-                None. Centroiding uses SciexWiff&rsquo;s defaults, validated against msConvert&rsquo;s.
+            ) : sciexOptions && !listHasWiff ? (
+              <div data-key="convertZtScan" style={{ marginTop: 16 }}>
+                {/* ZT Scan DIA is detected per run from the data; this only overrides it. */}
+                <label style={LABEL}>ZT Scan DIA</label>
+                <div style={SEG_TRACK}>
+                  <button type="button" onClick={() => onParam('ztScan', '')} style={seg(params.ztScan === '')}>
+                    Detect automatically
+                  </button>
+                  <button type="button" onClick={() => onParam('ztScan', 'yes')} style={seg(params.ztScan === 'yes')}>
+                    Force ZT
+                  </button>
+                  <button type="button" onClick={() => onParam('ztScan', 'no')} style={seg(params.ztScan === 'no')}>
+                    Force not ZT
+                  </button>
+                </div>
+                <div style={{ marginTop: 8, fontSize: 11.5, color: '#98A2B3', lineHeight: 1.5 }}>
+                  {params.ztScan === ''
+                    ? 'Each run is checked: ZT Scan DIA runs are de-summed and written as <name>.ztd.scxs, others as <name>.scxs.'
+                    : 'Override for every run; the log warns where the data disagree. Rarely needed.'}
+                </div>
               </div>
             ) : isMzml ? (
               <>
@@ -594,6 +608,27 @@ export function ConvertRawForm({
                   value={params.threadsPerFile}
                   onChange={onParam}
                 />
+              </div>
+            )}
+            {listHasWiff && (
+              <div data-key="convertZtScan" style={{ marginTop: 18 }}>
+                <label style={LABEL}>ZT Scan DIA (.wiff files)</label>
+                <div style={SEG_TRACK}>
+                  <button type="button" onClick={() => onParam('ztScan', '')} style={seg(params.ztScan === '')}>
+                    Detect automatically
+                  </button>
+                  <button type="button" onClick={() => onParam('ztScan', 'yes')} style={seg(params.ztScan === 'yes')}>
+                    Force ZT
+                  </button>
+                  <button type="button" onClick={() => onParam('ztScan', 'no')} style={seg(params.ztScan === 'no')}>
+                    Force not ZT
+                  </button>
+                </div>
+                <div style={{ marginTop: 8, fontSize: 11.5, color: '#98A2B3', lineHeight: 1.5 }}>
+                  {params.ztScan === ''
+                    ? 'Each run is checked: ZT Scan DIA runs are de-summed and written as <name>.ztd.scxs, others as <name>.scxs.'
+                    : 'Override for every run; the log warns where the data disagree. Rarely needed.'}
+                </div>
               </div>
             )}
           </div>

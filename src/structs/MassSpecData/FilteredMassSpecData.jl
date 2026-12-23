@@ -189,8 +189,7 @@ end
 """
     get_ms2_scan_priority_order_im(spectra::MassSpecData, n_im_bins::Int) -> Vector{Int32}
 
-Ion-mobility (packet) variant of `get_ms2_scan_priority_order`, modelled on the
-scanning-quad `get_ms2_scan_priority_order_q1` of feat/zt-scanning-v2. Same outer
+Ion-mobility (packet) variant of `get_ms2_scan_priority_order`. Same outer
 round-robin over `SCAN_PRIORITY_N_RT_BINS` RT bins, but each RT bin keeps its own
 rotation over (isolation window × IM bin) cells and a visit returns the highest-TIC
 undrawn packet of the NEXT cell. No cell is revisited until every other non-empty

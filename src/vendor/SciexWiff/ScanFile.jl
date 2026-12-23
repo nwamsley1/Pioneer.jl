@@ -18,15 +18,28 @@ struct ScanFormatError <: Exception
 end
 Base.showerror(io::IO, e::ScanFormatError) = print(io, "ScanFormatError: ", e.msg)
 
-"Per-thread scratch for one decoded block."
+"""
+Per-thread scratch for one decoded block. A run read from disk (`read_scan!`) reads each record's bytes into `raw`
+through the buffer's own handle `io` on the `.wiff.scan` (opened on first use, closed by `close_scan!`).
+"""
 mutable struct ScanBuffer
     n::Int
     bin::Vector{UInt32}
     intensity::Vector{UInt32}
     cal_a::Float64
     cal_b::Float64
+    raw::Vector{UInt8}
+    io::Union{Nothing, IOStream}
+    io_path::String
 end
-ScanBuffer() = ScanBuffer(0, UInt32[], UInt32[], NaN, NaN)
+ScanBuffer() = ScanBuffer(0, UInt32[], UInt32[], NaN, NaN, UInt8[], nothing, "")
+
+"Close the buffer's handle on a `.wiff.scan`, if it has one."
+function close_scan!(buf::ScanBuffer)
+    buf.io === nothing || close(buf.io)
+    buf.io = nothing; buf.io_path = ""
+    buf
+end
 
 @inline bin_to_mz(bin, a::Float64, b::Float64) = (v = a * (bin / 40 - b); v * v)
 @inline mz_to_bin(mz, a::Float64, b::Float64) = 40 * (sqrt(mz) / a + b)
@@ -68,7 +81,7 @@ function decode_block!(buf::ScanBuffer, s::AbstractVector{UInt8}, meta_start::In
     end
     # every token is at least one byte, so this bounds the peak count (padding included)
     cap = stop - Int(ff) - 9
-    length(buf.bin) < cap && (resize!(buf.bin, cap); resize!(buf.intensity, cap))
+    length(buf.bin) < cap && (n2 = max(cap, 2 * length(buf.bin)); resize!(buf.bin, n2); resize!(buf.intensity, n2))
     bins = buf.bin; ints = buf.intensity
     i = Int(ff) + 9; n = 0; pos = UInt64(start)
     @inbounds while i < stop

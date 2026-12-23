@@ -327,7 +327,7 @@ end
 const SCXS_FIXTURE_WIFF = joinpath(root, "..", "..", "temp", "zenodo", "sciex_wiff_fixture", "BenchSample_B_nswath4_25ng.wiff")
 const SCXS_FIXTURE_OUT = joinpath(data_dir, "precompile", "sciex_scxs")
 convert_scxs_fixture() = (rm(SCXS_FIXTURE_OUT; force = true, recursive = true);
-                          Pioneer.convertSciex(SCXS_FIXTURE_WIFF; output_dir = SCXS_FIXTURE_OUT, zt_scan = false))
+                          Pioneer.convertSciex(SCXS_FIXTURE_WIFF; output_dir = SCXS_FIXTURE_OUT))
 maybe_run("convertSciex") do
     convert_scxs_fixture()
 end
@@ -338,19 +338,26 @@ end
 
 
 ##########################################
-# SCIEX ZT Scan DIA (scanning quadrupole)
+# SCIEX ZT Scan DIA: synthetic run, de-summed conversion and search
 ##########################################
-# No ZT fixture is downloaded: synthetic `.zt.scxs` runs are generated from the Altimeter library the
-# BuildSpecLib target builds above (src/build/synthetic_zt.jl), so the scanning-quad search compiles
-# for ScxsMassSpecData without real ZT data. That library, not the committed test library, because its
-# fragment index holds the 8 fragments quad tuning's triangle fit requires. The check afterwards fails
-# the target if any ZT stage fell back to its non-ZT path.
+# The SWATH fixture above never takes the ZT-only paths. A synthetic ZT run (src/build/synthetic_zt.jl), built in
+# memory from the small E. coli library the BuildSpecLib target above produces, covers them with no download: ZT
+# detection, de-summing and halving at conversion, then the de-summed search (Q1 features, PSM collapse, de-summed
+# quad tuning; check_zt_search_ran fails the target if any of them did not run). That library, not the committed
+# test library, because its fragment index holds the 8 fragments quad tuning's fit needs.
 include(joinpath(root, "synthetic_zt.jl"))
 const ZT_SYNTH_LIBRARY = joinpath(data_dir, "precompile", "ecoli_small_altimeter.poin")
-maybe_run("SearchDIA_zt") do
-    isdir(ZT_SYNTH_LIBRARY) ||                  # so the target also works alone via the `cmd` filter
+const ZT_SYNTH_OUT = joinpath(data_dir, "precompile", "synthetic_zt")
+function convert_zt_synthetic()
+    isdir(ZT_SYNTH_LIBRARY) ||             # so the target also works alone via the `cmd` filter
         Pioneer.BuildSpecLib(joinpath(data_dir, "precompile", "build_ecoli_altimeter.json"))
-    generate_synthetic_zt_runs(ZT_SYNTH_LIBRARY, joinpath(data_dir, "precompile", "synthetic_zt"))
+    write_synthetic_zt_scxs(ZT_SYNTH_LIBRARY, ZT_SYNTH_OUT)
+end
+maybe_run("convertSciex_zt") do
+    convert_zt_synthetic()
+end
+maybe_run("SearchDIA_zt") do
+    convert_zt_synthetic()                 # always fresh (a second or two): never a stale run from an older build
     search_checked(joinpath(data_dir, "precompile", "search_ecoli_zt.json"))
     check_zt_search_ran(joinpath(data_dir, "precompile", "zt_results"))
 end

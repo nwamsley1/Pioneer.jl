@@ -26,7 +26,9 @@ include("Centroid.jl")
 include("Codec.jl")
 include("Container.jl")
 include("ArrowOut.jl")
+include("Desum.jl")
 include("Convert.jl")
+include("Synthetic.jl")
 
 export WiffRun, ScanBuffer, CentroidBuffer, CentroidParams, read_scan!, centroid!,
     ms_order, window, cycle_experiment, retention_time_min, bin_to_mz,

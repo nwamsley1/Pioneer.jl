@@ -16,11 +16,17 @@ struct WiffRun
     windows::Vector{SwathWindow}
     scan_ranges::Vector{Tuple{Float64,Float64}}   # acquired m/z range per experiment
     method_name::String
-    scan::Vector{UInt8}          # memory-mapped `.wiff.scan`
+    scan::Vector{UInt8}          # memory-mapped `.wiff.scan` (or the bytes themselves, for a run built in memory)
     calibration::Vector{NTuple{2,Float64}}   # per-record (a, b) from TOFCalibrationData; used when a block has none
     bin_step::Int                            # bins per delta unit (8 ZenoTOF; 4 TripleTOF, detected)
     instrument_model::String                 # from the run log ("TripleTOF 5600"/"TripleTOF 6600"), or ""
+    # read_scan! reads each record from `scan_path` into the caller's buffer instead of through `scan`: a pass over
+    # the whole map would leave the whole file in the process's resident memory (the map stays for spot reads)
+    read_direct::Bool
 end
+WiffRun(wiff_path, scan_path, sample, index, windows, scan_ranges, method_name, scan, calibration, bin_step,
+        instrument_model) = WiffRun(wiff_path, scan_path, sample, index, windows, scan_ranges, method_name, scan,
+                                    calibration, bin_step, instrument_model, false)
 
 # TripleTOF 5600/5600+ TOFCalibrationData reads every m/z low by a constant factor 0.99068 (y1 K/R ions on three
 # instruments: PXD028735, PXD001587, PXD010912); m/z ∝ a², so scale a by 1/sqrt(0.99068). The 6600 needs none.
@@ -78,7 +84,8 @@ function WiffRun(wiff::AbstractString; sample::Integer = 1, scan_path::AbstractS
     ranges = read_scan_ranges(cf, length(windows) + 1)
     scan = Mmap.mmap(scan_path)
     step = detect_bin_step(scan, index)
-    WiffRun(String(wiff), String(scan_path), sample, index, windows, ranges, read_method_name(cf), scan, calibration, step, model)
+    WiffRun(String(wiff), String(scan_path), sample, index, windows, ranges, read_method_name(cf), scan, calibration, step,
+            model, true)
 end
 
 Base.length(run::WiffRun) = length(run.index)
@@ -107,7 +114,19 @@ function read_scan!(buf::ScanBuffer, run::WiffRun, r::Integer)
         r <= length(run.calibration) || throw(ScanFormatError("record $r has no block metadata and no TOFCalibrationData entry"))
         buf.cal_a, buf.cal_b = run.calibration[r]
     end
-    decode_block!(buf, run.scan, ix.meta_start[r], ix.block_offset[r], ix.block_size[r], run.bin_step)
+    run.read_direct || return decode_block!(buf, run.scan, ix.meta_start[r], ix.block_offset[r], ix.block_size[r], run.bin_step)
+    # only this record's bytes [meta_start, block end), read into buf.raw
+    ms = Int64(ix.meta_start[r]); ff = Int64(ix.block_offset[r]); sz = ix.block_size[r]
+    stop = ff + sz
+    stop <= length(run.scan) || throw(ScanFormatError("block at $ff runs past end of file"))
+    len = Int(stop - ms)
+    if buf.io === nothing || buf.io_path != run.scan_path
+        close_scan!(buf); buf.io = open(run.scan_path, "r"); buf.io_path = run.scan_path
+    end
+    length(buf.raw) < len && resize!(buf.raw, max(len, 2 * length(buf.raw)))
+    seek(buf.io, ms)
+    GC.@preserve buf unsafe_read(buf.io, pointer(buf.raw), len)
+    decode_block!(buf, buf.raw, Int64(0), ff - ms, sz, run.bin_step)
 end
 
 """
@@ -135,38 +154,24 @@ function detect_bin_step(scan::AbstractVector{UInt8}, index::ScanIndex)
     best
 end
 
-"""
-    zt_candidate_windows(windows) -> Bool
-
-The window table ZT Scan DIA writes: at least 100 contiguous windows (its Q1 reporting bins). A sanity check on a
-run the user declares ZT, not a detector: stepped SWATH with contiguous narrow windows passes it too (nSWATH:
-173 × 2.9 Da). The `.wiff` does not record the scan mode (notes/zt_scan_format.md), so the user says which it is.
-"""
-function zt_candidate_windows(w::AbstractVector{SwathWindow})
-    length(w) >= 100 || return false
-    all(k -> abs(w[k+1].lo - w[k].hi) < 1e-3, 1:length(w)-1)
-end
-
 _median(v) = (s = sort(v); n = length(s); isodd(n) ? s[(n + 1) ÷ 2] : (s[n ÷ 2] + s[n ÷ 2 + 1]) / 2)
 
 """
-    acquisition_metadata(run; zt_scan = false) -> Dict{String,String}
+    acquisition_metadata(run; zt_scan = false, source = "user") -> Dict{String,String}
 
 Facts about the acquisition written into the converter's outputs (Arrow schema metadata, `.scxs` meta.json):
 
-- `acquisition_type`: `zt_scan_dia` or `swath`, as the user declared it (`zt_scan`); `acquisition_type_source`:
-  `user`. The `.wiff` does not record the scan mode, so it is never guessed.
+- `acquisition_type`: `zt_scan_dia` or `swath` (`convert_run` de-sums ZT runs and labels them `zt_scan_dia_desummed`); `acquisition_type_source`: `detected` (from the data, `detect_zt`)
+  or `user` (an explicit override).
 - `acquisition_method`: the method name.
 - `acquisition_mode` = `dia` (`acquisition_mode_source` = `vendor`): only SWATH-method runs are converted.
 - ZT only: `q1_bin_width_mz`, `q1_bin_step_mz` (mean over the method's Q1 bins), `q1_bins_per_cycle`,
   `q1_first_bin_center_mz`, `q1_last_bin_center_mz`, `q1_bin_dwell_ms` (median MS2 spacing within a cycle),
   `q1_scan_rate_mz_per_s`. The quad window width is not recorded: the `.wiff` does not store it, and method names
   are not a reliable source (`…_5-3DaQ1`).
-
-Throws `ArgumentError` when `zt_scan` is set on a run whose window table cannot be ZT (`zt_candidate_windows`).
 """
-function acquisition_metadata(run::WiffRun; zt_scan::Bool = false)
-    m = Dict{String,String}("acquisition_method" => run.method_name, "acquisition_type_source" => "user",
+function acquisition_metadata(run::WiffRun; zt_scan::Bool = false, source::AbstractString = "user")
+    m = Dict{String,String}("acquisition_method" => run.method_name, "acquisition_type_source" => String(source),
                             # only SWATH-method runs convert (read_swath_windows), so the mode is always DIA
                             "acquisition_mode" => "dia", "acquisition_mode_source" => "vendor",
                             "acquisition_mode_evidence" => "sciex SWATHMethod, $(length(run.windows)) windows",
@@ -175,9 +180,8 @@ function acquisition_metadata(run::WiffRun; zt_scan::Bool = false)
         m["acquisition_type"] = "swath"
         return m
     end
-    zt_candidate_windows(run.windows) || throw(ArgumentError(
-        "$(basename(run.wiff_path)) was declared ZT Scan DIA, but its method has $(length(run.windows)) windows " *
-        "that are not a contiguous Q1 bin table (ZT has hundreds). Convert it without ZT."))
+    length(run.windows) >= 2 || throw(ArgumentError(
+        "$(basename(run.wiff_path)) has $(length(run.windows)) MS2 window(s): it cannot be ZT Scan DIA"))
     w = run.windows; E = experiments_per_cycle(run)
     step = (w[end].lo - w[1].lo) / (length(w) - 1)      # bins alternate slightly in width: average over the ramp
     dwell = Float64[]

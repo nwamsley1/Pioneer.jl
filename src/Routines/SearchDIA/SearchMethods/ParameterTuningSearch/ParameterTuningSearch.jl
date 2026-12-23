@@ -165,9 +165,7 @@ function initialize_models!(search_context, ms_file_idx, params)
 
     # Quad transmission: trust the stated isolation width with a hard
     # square cutoff during tuning, before any file-specific Razo fit.
-    # (Scanning-quad files keep the model installed from their geometry; ZT/tuning.jl.)
-    zt_keeps_quad_model(getZTGeometry(search_context, ms_file_idx)) ||
-        setQuadTransmissionModel!(search_context, ms_file_idx, SquareQuadModel(0.0f0))
+    setQuadTransmissionModel!(search_context, ms_file_idx, SquareQuadModel(0.0f0))
 end
 
 
@@ -698,7 +696,8 @@ function process_file!(
 
     try
         initialize_models!(search_context, ms_file_idx, params)
-        scan_priority = tuning_scan_priority(getZTGeometry(search_context, ms_file_idx), spectra)
+        scan_priority = getImScans(spectra) === nothing ? get_ms2_scan_priority_order(spectra) :
+                        get_ms2_scan_priority_order_im(spectra, TUNING_IM_BINS)
         total_ms2 = length(scan_priority)
         if total_ms2 == 0
             iteration_state.failed_with_exception = true

@@ -217,10 +217,10 @@ end
 function parseBinaryDataList(binary_data_list::EzXML.Node)
     mz_array, intensity_array = nothing, nothing
     is_mz_array, is_intensity_array = false, false
-    #Assumption here is that the intensities and m/z arrays both have the same precision
-    precision = zero(Float32)
     for nl in eachelement(binary_data_list)
         is_mz_array, is_intensity_array = false, false
+        # Per array: msConvert's default writes 64-bit m/z and 32-bit intensities.
+        precision = zero(Float32)
         for sl in eachelement(nl)
             if sl.name =="cvParam"
                 if sl["name"] == "m/z array"
@@ -618,7 +618,8 @@ end
 function readMzML(
     mzML_path::String,
     output_path::String,
-    skip_scan_header::Bool)
+    skip_scan_header::Bool;
+    metadata::Union{Nothing, AbstractDict{String, String}} = nothing)
     root_elements = EzXML.root(EzXML.readxml(mzML_path))
     # Create a namespace map
     ns = Dict("ms" => "http://psi.hupo.org/ms/mzml")
@@ -647,20 +648,63 @@ function readMzML(
         end
     end
 
-    Arrow.write(output_path, DataFrame(pairedSpectra))
+    if metadata === nothing || isempty(metadata)
+        Arrow.write(output_path, DataFrame(pairedSpectra))
+    else
+        Arrow.write(output_path, DataFrame(pairedSpectra); metadata = metadata)
+    end
 end
+
+"""
+    sciex_mzml_source(path; max_lines = 2_000) -> Bool
+
+Whether an mzML was converted from SCIEX vendor files (msConvert output of a `.wiff` / `.wiff2`). Reads only the
+file header, up to the start of the run: a `.wiff` / `.wiff2` / `.wiff.scan` source file, the SCIEX WIFF file or
+nativeID format terms (MS:1000562, MS:1000770) or ProteoWizard's SCIEX reader (`pwiz_Reader_ABI`). The instrument
+model is not used: msConvert does not know every SCIEX model (it fails on the ZenoTOF 8600 unless told to ignore it).
+"""
+function sciex_mzml_source(path::AbstractString; max_lines::Int = 2_000)
+    open(path) do io
+        for (i, l) in enumerate(eachline(io))
+            i > max_lines && break
+            occursin("<run ", l) && break
+            (occursin("MS:1000562", l) || occursin("MS:1000770", l) || occursin("pwiz_Reader_ABI", l) ||
+             occursin(r"\.wiff(2|\.scan)?\"", lowercase(l))) && return true
+        end
+        return false
+    end
+end
+
+"""
+    sciex_mzml_warning(names) -> String
+
+The one warning for SCIEX runs that come from mzML, shown by convertMzML and by SearchDIA (from the `.arrow`
+label `source_vendor = sciex`, `source_format = mzML`).
+"""
+function sciex_mzml_warning(names::AbstractVector{<:AbstractString})
+    shown = join(first(names, 5), ", ") * (length(names) > 5 ? " and $(length(names) - 5) more" : "")
+    return "$(length(names)) SCIEX run(s) come from mzML ($shown). SCIEX data searched from mzML gives fewer " *
+           "identifications than the same runs converted from the vendor files: if you have the original .wiff + " *
+           ".wiff.scan files, convert those instead (convertSciex; in the app, Convert with the SCIEX option). ZT Scan " *
+           "DIA runs are affected most: their spectra can only be de-summed from the vendor files, so from mzML both " *
+           "results and search times are sub-optimal."
+end
+
+const SCIEX_MZML_ARROW_METADATA = Dict{String, String}("source_vendor" => "sciex", "source_format" => "mzML")
 
 function process_mzml_file(
     input_path::String,
     output_path::String,
-    skip_scan_header::Bool)
+    skip_scan_header::Bool;
+    sciex::Bool = false)
 
     file_label = splitext(basename(input_path))[1]
     println("Starting Conversion For: $file_label")
 
     start_ns = time_ns()
     try
-        readMzML(input_path, output_path, skip_scan_header)
+        readMzML(input_path, output_path, skip_scan_header;
+                 metadata = sciex ? SCIEX_MZML_ARROW_METADATA : nothing)
     catch err
         if err isa ProfileModeMzMLError
             println(
@@ -720,7 +764,7 @@ convertMzML("path/to/mzml/files", skip_scan_header=false)
 ```
 # Notes
 
-Each mzML file is converted to a corresponding Arrow IPC (.arrow) file in the output directory. Use it for SCIEX `.wiff2` runs (convert them to mzML with msConvert first); `.wiff` runs can be converted directly with `convertSciex`.
+Each mzML file is converted to a corresponding Arrow IPC (.arrow) file in the output directory. Use it for SCIEX `.wiff2` runs (convert them to mzML with msConvert first); `.wiff` runs should be converted directly with `convertSciex`. mzML files from SCIEX vendor files are converted, with one warning that SCIEX data from mzML gives fewer identifications than from the vendor files (ZT Scan DIA runs most, with sub-optimal search times too); their `.arrow` files are labelled (`source_vendor = sciex`, `source_format = mzML`) so that SearchDIA repeats the warning.
 """
 function convertMzML(
     mzml_path::String;
@@ -772,9 +816,15 @@ function convertMzML(
         return nothing
     end
 
+    sciex = falses(length(mzml_paths))
+    for file_index in queue.files_to_convert
+        sciex[file_index] = try sciex_mzml_source(mzml_paths[file_index]) catch; false end
+    end
+
     if concurrent_files == 1 || length(queue.files_to_convert) == 1
         for file_index in queue.files_to_convert
-            process_mzml_file(mzml_paths[file_index], output_paths[file_index], skip_scan_header)
+            process_mzml_file(mzml_paths[file_index], output_paths[file_index], skip_scan_header;
+                              sciex = sciex[file_index])
         end
     else
         sem = Base.Semaphore(concurrent_files)
@@ -785,7 +835,8 @@ function convertMzML(
                     process_mzml_file(
                         mzml_paths[file_index],
                         output_paths[file_index],
-                        skip_scan_header
+                        skip_scan_header;
+                        sciex = sciex[file_index]
                     )
                 finally
                     Base.release(sem)
@@ -794,6 +845,10 @@ function convertMzML(
         end
     end
 
+    if any(sciex)
+        println()
+        println("Warning: ", sciex_mzml_warning([splitext(basename(mzml_paths[i]))[1] for i in findall(sciex)]))
+    end
     println("Total conversion time: $(format_convert_mzml_duration(time_ns() - total_start_ns))")
     return nothing
 end

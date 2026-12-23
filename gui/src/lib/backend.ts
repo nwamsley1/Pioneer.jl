@@ -1,3 +1,9 @@
+// ©2026 Washington University
+//
+// This file is part of Pioneer.jl and is licensed under the
+// Washington University non-commercial research license.
+// See the LICENSE file in the project root for full terms.
+
 /** Thin typed wrappers over the Rust commands and events. */
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
@@ -114,6 +120,11 @@ export interface StorageInfo {
  *  failed check never blocks a run. */
 export const storageKinds = (paths: string[]): Promise<StorageInfo[]> =>
   invoke<StorageInfo[]>('storage_kinds', { paths }).catch(() => [])
+
+/** The inputs (files, or files directly inside folders) that are SCIEX data from mzML: SCIEX `.mzML`, or `.arrow`
+ *  that convertMzML labelled so. Empty on any failure: the check only decides whether to warn. */
+export const sciexMzmlInputs = (paths: string[]): Promise<string[]> =>
+  invoke<string[]>('sciex_mzml_inputs', { paths }).catch(() => [])
 
 /** One finished run as the store holds it. `snapshot` is the form state as
  *  JSON — opaque to the Rust side, which should not need to know the shape of

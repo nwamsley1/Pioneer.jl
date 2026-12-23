@@ -51,10 +51,18 @@ using SHA
     @test isapprox(npk, 5_054_136; rtol = identical ? 0 : 1e-4)
     @test isapprox(sint, 5.356238101387197e8; rtol = identical ? 1e-9 : 1e-4)
 
-    # convertSciex (the pioneer convert-sciex entry point) on the fixture
+    # ZT detection: nSWATH (173 contiguous 2.9 Da windows) is not ZT. The fixture keeps ~10 of 174 scans per
+    # cycle, so few neighbouring scans can be compared; whatever is compared must not look like a moving sum.
+    det = SciexWiff.detect_zt(r)
+    @test !det.zt && det.n_cycles > 0 && det.repeat_share < 0.15
+
+    # convertSciex (the pioneer convert-sciex entry point) on the fixture, detecting the scan mode
     paths = redirect_stdout(devnull) do
-        convertSciex(FIXTURE_WIFF; output_dir = joinpath(out, "cs"), zt_scan = false)
+        convertSciex(FIXTURE_WIFF; output_dir = joinpath(out, "cs"))
     end
     @test length(paths) == 1 && length(Pioneer.loadMassSpecData(only(paths))) == 8_916
     @test basename(only(paths)) == "BenchSample_B_nswath4_25ng.scxs"
+    cm = SciexWiff.open_scxs(only(paths)).meta
+    @test cm["acquisition_type"] == "swath" && cm["acquisition_type_source"] == "detected"
+    @test cm["zt_detect_result"] == "not_zt" && haskey(cm, "zt_detect_repeat_share")
 end

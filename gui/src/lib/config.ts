@@ -1,3 +1,9 @@
+// ©2026 Washington University
+//
+// This file is part of Pioneer.jl and is licensed under the
+// Washington University non-commercial research license.
+// See the LICENSE file in the project root for full terms.
+
 /** Translating between the SearchDIA form and Pioneer's params JSON.
  *
  *  Ported from `buildJsonBase` / `configToState` / `computeExtras` in
@@ -469,8 +475,8 @@ export function searchConfigToState(obj: unknown): Partial<SearchParams> | null 
 export function buildConvertArgs(s: ConvertParams): string[] {
   const args: string[] = [s.input.trim()]
   if (s.outputDir.trim()) args.push('--output-dir', s.outputDir.trim())
-  // convertBruker takes the input and the output folder and nothing else; convertSciex also
-  // takes the ZT Scan DIA answer, which it would otherwise ask for on a terminal it does not have.
+  // convertBruker takes the input and the output folder and nothing else; convertSciex detects ZT
+  // Scan DIA itself and takes --zt / --no-zt only when the advanced override is set.
   if (s.format === 'sciex') {
     if (s.ztScan) args.push(s.ztScan === 'yes' ? '--zt' : '--no-zt')
     return args
@@ -545,6 +551,7 @@ export function formatOfFile(path: string): ConvertFormat | null {
   const p = path.trim().toLowerCase()
   if (p.endsWith('.raw')) return 'raw'
   if (p.endsWith('.mzml')) return 'mzml'
+  if (p.endsWith('.wiff')) return 'sciex'
   return null
 }
 
@@ -574,6 +581,9 @@ export function convertGroups(files: string[]): ConvertGroup[] {
   const groups: ConvertGroup[] = []
   if (raw.length) groups.push({ format: 'raw', files: raw })
   if (mzml.length) groups.push({ format: 'mzml', files: mzml })
+  // A .wiff group is staged with each run's .wiff.scan (paths::stage_files) and converted as one folder.
+  const wiff = files.filter((f) => formatOfFile(f) === 'sciex')
+  if (wiff.length) groups.push({ format: 'sciex', files: wiff })
   return groups
 }
 

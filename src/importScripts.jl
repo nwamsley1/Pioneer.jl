@@ -226,10 +226,9 @@ function importScripts()
     # fusedScan defines FusedScratch, which SearchTypes references as a field
     # on SimpleLibrarySearch — must load first.
     safe_include!(joinpath(package_root, "src", "Routines", "SearchDIA", "CommonSearchUtils", "fusedScan.jl"))
-    # Scanning-quad (ZT): ZTGeometry is a SearchContext field, so it loads before SearchTypes.
-    # The rest of ZT/ loads after LibrarySearch.jl, below.
-    include_files!(joinpath(package_root, "src", "Routines", "SearchDIA", "ZT"),
-                   ["geometry.jl", "transmission_model.jl"])
+    # MainFileState is a SearchContext field, so it loads before SearchTypes. The rest of ZT/ loads after
+    # LibrarySearch.jl, below.
+    include_files!(joinpath(package_root, "src", "Routines", "SearchDIA", "LargeFiles"), ["file_state.jl"])
     safe_include!(joinpath(package_root, "src", "Routines", "SearchDIA", "SearchMethods", "SearchTypes.jl"))
     # Per-file acquisition mode (DDA / DIA), decided at search start; uses SearchContext.
     safe_include!(joinpath(package_root, "src", "Routines", "SearchDIA", "acquisition_mode.jl"))
@@ -364,17 +363,17 @@ function importScripts()
 
     safe_include!(joinpath(package_root, "src", "Routines", "SearchDIA", "LibrarySearch.jl"))
 
-    # Scanning-quad (ZT) search: the hooks the search methods call, and their implementations.
-    # Last, because the hooks dispatch on the search methods' parameter and result types.
+    # Main Search in rounds for large files, and de-summed ZT Scan DIA files. Last, because these dispatch on
+    # the search methods' parameter and result types.
+    include_files!(joinpath(package_root, "src", "Routines", "SearchDIA", "LargeFiles"), [
+        "context.jl",               # per-file Main Search state
+        "chunked_main_search.jl",   # MainSearch: deconvolution in rounds, PSMs on disk when large
+        "partitioned_scoring.jl",   # MainSearch: files with PSMs on disk scored from disk
+    ])
     include_files!(joinpath(package_root, "src", "Routines", "SearchDIA", "ZT"), [
-        "context.jl",               # per-file ZT state: geometry, mode, solver tolerance
-        "tuning.jl",                # ParameterTuningSearch hooks
-        "quad_tuning.jl",           # QuadTuningSearch: transmission triangle fit
-        "candidacy.jl",             # library_search: re-anchor, expand, thin
-        "metascan_collapse.jl",     # MainSearch: per-bin PSMs -> meta-PSMs
-        "chunked_main_search.jl",   # MainSearch: chunked deconvolution + collapse
-        "partitioned_scoring.jl",   # MainSearch: multi-chunk files scored from disk
-        "chromatogram_collapse.jl", # IntegrateChromatogramsSearch hooks
+        "desum_dia.jl",             # de-summed ZT files searched as overlapping DIA
+        "desum_features.jl",        # de-summed ZT: per-cycle Q1 features
+        "desum_psm_collapse.jl",    # de-summed ZT: one PSM per (precursor, cycle)
     ])
 
 
