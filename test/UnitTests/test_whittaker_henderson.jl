@@ -6,8 +6,8 @@
 
 # Unit tests for Whittaker-Henderson smoother (src/utils/ML/wittakerHendersonSmoothing.jl).
 #
-# Tests the pentadiagonal LDL' smoother used for chromatogram smoothing
-# during peak integration. Validates that noisy signals are recovered,
+# Tests the 2nd-order (pentadiagonal LDL') and 3rd-order (banded QR) smoothers used for
+# chromatogram smoothing during peak integration. Validates that noisy signals are recovered,
 # smoothing strength scales with λ, and edge cases are handled.
 #
 # Run standalone: julia --project=. test/UnitTests/test_whittaker_henderson.jl
@@ -20,7 +20,7 @@ if !@isdefined(Pioneer)
     using Statistics
 end
 
-using Pioneer: WHWorkspace, whitsmddw!
+using Pioneer: WHWorkspace, whitsmddw!, whitsm_order3!, WHSmooth!
 
 @testset "Whittaker-Henderson Smoother" begin
 
@@ -222,6 +222,98 @@ end
     @test all(isfinite.(z2))
     # Results should be different (different signals)
     @test z1[1:30] != z2
+end
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# 3rd-order smoother (whitsm_order3!)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# Reference: the normal equations (W + λ D₃'D₃) z = W b, solved with enough digits that squaring D₃ does no harm
+function order3_reference(x, b, w, λ)
+    n = length(x)
+    setprecision(BigFloat, 512) do
+        X = BigFloat.(x)
+        A = zeros(BigFloat, n, n)
+        for i in 1:n; A[i, i] = w[i]; end
+        for j in 1:n-3
+            v = [1 / prod(X[k] - X[l] for l in j:j+3 if l != k) for k in j:j+3]
+            A[j:j+3, j:j+3] .+= BigFloat(λ) .* v .* v'
+        end
+        return max.(Float32.(A \ (BigFloat.(w) .* BigFloat.(b))), 0f0)
+    end
+end
+function order3(x, b, w, λ = 5f-7)
+    ws = WHWorkspace(length(x))
+    whitsm_order3!(ws, x, b, w, length(x), λ)
+    return ws.z
+end
+peak(x, center, sd) = 1f5 .* exp.(-(x .- center) .^ 2 ./ (2 * sd^2))
+
+@testset "order 3: slices milliseconds apart" begin
+    # 2 Da ZT Scan DIA: five Q1 slices 2.5 ms apart in every 1.8 s cycle. x as WHSmooth! passes it: RT (min) / window.
+    # λ D₃'D₃ reaches ~1e18 here; a solver that forms it returns noise.
+    Random.seed!(5)
+    rt = Float32[20 + (1.8 * cycle + 0.0025 * slice) / 60 for cycle in 0:19 for slice in 0:4]
+    width = rt[end] - rt[1]
+    x = rt ./ width
+    b = peak(rt, 20.3f0, 0.06f0) .* (1 .+ 0.1f0 .* randn(Float32, length(rt)))
+    w = repeat(Float32[0.3, 0.7, 1.0, 0.7, 0.3], 20)
+    z = order3(x, b, w)
+    @test z ≈ order3_reference(x, b, w, 5f-7) rtol = 1e-5
+    @test abs(rt[argmax(z)] - 20.3f0) < 1.8f0 / 60
+    @test maximum(z) ≈ 1f5 rtol = 0.1
+end
+
+@testset "order 3: agrees with the reference" begin
+    Random.seed!(7)
+    for n in (4, 5, 6, 7, 20, 121), trial in 1:5
+        x = 20f0 .+ cumsum(0.2f0 .+ rand(Float32, n)) ./ n
+        b = peak(x, x[(n + 1) ÷ 2], 0.1f0) .+ 1f3 .* rand(Float32, n)
+        w = 0.25f0 .+ 0.75f0 .* rand(Float32, n)
+        @test order3(x, b, w) ≈ order3_reference(x, b, w, 5f-7) rtol = 1e-5
+        # points below the transmission cutoff have no weight; three others are enough
+        keep = randperm(n)[1:max(3, n ÷ 2)]
+        w0 = [i in keep ? w[i] : 0f0 for i in 1:n]
+        b0 = b .* (w0 .> 0)
+        @test order3(x, b0, w0) ≈ order3_reference(x, b0, w0, 5f-7) rtol = 1e-5
+    end
+end
+
+@testset "order 3: quadratics are not smoothed" begin
+    x = Float32.(range(0, 1, 30))
+    b = 1 .+ 2 .* x .- x .^ 2
+    @test order3(x, b, ones(Float32, 30), 1f0) ≈ b rtol = 1e-5
+    @test all(==(0f0), order3(x, -b, ones(Float32, 30)))   # clamped at zero
+end
+
+@testset "order 3: workspace larger than the trace, no allocations" begin
+    x = Float32.(range(0, 1, 40)); b = peak(x, 0.5f0, 0.1f0); w = ones(Float32, 40)
+    ws = WHWorkspace(200)
+    fill!(ws.z, -1f0)
+    solve!(ws, x, b, w) = whitsm_order3!(ws, x, b, w, 40, 5f-7)
+    solve!(ws, x, b, w)
+    @test ws.z[1:40] == order3(x, b, w)
+    @test all(==(-1f0), ws.z[41:end])
+    @test (@allocated solve!(ws, x, b, w)) == 0
+end
+
+@testset "WHSmooth!: padding, fixed RT scale, workspace reuse" begin
+    rt = Float32.(range(30, 31, 25))
+    intensity = peak(rt, 30.5f0, 0.1f0)
+    fraction = fill(0.5f0, 25); fraction[3] = 0.1f0        # below the cutoff: no weight
+    ws = WHWorkspace(60)
+    smooth!(ws, n_pad, rt_scale) = WHSmooth!(ws, intensity, fraction, rt, 25, n_pad, 0.25f0, 1f-6; rt_scale = rt_scale)
+    for n_pad in (0, 5), rt_scale in (0f0, 0.33f0)
+        for v in (ws.b, ws.w_tmp, ws.x_tmp, ws.z); fill!(v, NaN32); end    # leftovers of an earlier, longer trace
+        smooth!(ws, n_pad, rt_scale)
+        n = 25 + 2n_pad
+        scale = rt_scale > 0 ? rt_scale : rt[end] - rt[1]
+        spacing = rt[2] - rt[1]
+        x = [rt[1] .- spacing .* (n_pad:-1:1); rt; rt[end] .+ spacing .* (1:n_pad)] ./ scale
+        w = [ones(Float32, n_pad); [f >= 0.25f0 ? f : 0f0 for f in fraction]; ones(Float32, n_pad)]
+        b = [zeros(Float32, n_pad); [f >= 0.25f0 ? i / f : 0f0 for (i, f) in zip(intensity, fraction)]; zeros(Float32, n_pad)]
+        @test ws.z[1:n] ≈ order3_reference(x, b, w, 5f-7) rtol = 1e-5
+    end
 end
 
 end # top-level testset
