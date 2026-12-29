@@ -155,7 +155,7 @@ end
 """
 WHSmooth! — set up and solve the Whittaker-Henderson smoothing problem.
 All I/O goes through ws fields: ws.b (raw signal), ws.z (smoothed output),
-ws.u2 (zeroed), ws.w_tmp (weights), ws.x_tmp (RT positions).
+ws.w_tmp (weights), ws.x_tmp (RT positions). Only the active points 1:(m + 2n_pad) are written.
 """
 function WHSmooth!(ws::WHWorkspace,
                     intensity_col::AbstractVector,
@@ -168,13 +168,11 @@ function WHSmooth!(ws::WHWorkspace,
                     rt_scale::Float32 = 0f0)
 
     b  = ws.b
-    u2 = ws.u2
-    n  = ws.n_max
+    n  = m + 2*n_pad
 
-    # Reset b and second derivative
+    # Reset b
     @inbounds for i in range(1, n)
         b[i] = zero(Float32)
-        u2[i] = zero(Float32)
     end
 
     # Copy transmission-corrected data to b
@@ -226,21 +224,19 @@ function WHSmooth!(ws::WHWorkspace,
         x[i] /= rt_width
     end
 
-    active_length = m + (2*n_pad)
-
-    if m <= 1 || active_length < 3
+    if m <= 1 || n < 3
         # No smoothing possible — copy raw data into ws.z
-        @inbounds for i in 1:active_length
+        @inbounds for i in 1:n
             ws.z[i] = b[i]
         end
         return nothing
     end
 
-    # Solves in-place; result lives in ws.z[1:active_length]
-    if WH_ORDER3_LAMBDA[] > 0f0 && active_length >= 4
-        whitsm_order3!(ws, x, b, w, active_length, WH_ORDER3_LAMBDA[])
+    # Solves in-place; result lives in ws.z[1:n]
+    if WH_ORDER3_LAMBDA[] > 0f0 && n >= 4
+        whitsm_order3!(ws, x, b, w, n, WH_ORDER3_LAMBDA[])
     else
-        whitsmddw!(ws, x, b, w, active_length, λ)
+        whitsmddw!(ws, x, b, w, n, λ)
     end
     return nothing
 end

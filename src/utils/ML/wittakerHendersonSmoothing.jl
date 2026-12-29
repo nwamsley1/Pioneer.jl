@@ -7,12 +7,12 @@
 """
     WHWorkspace
 
-Pre-allocated workspace for the pentadiagonal Whittaker-Henderson solver.
+Pre-allocated workspace for the Whittaker-Henderson solvers.
 Create one per thread, reuse across all calls. Zero allocations per solve.
 """
 mutable struct WHWorkspace
-    # Penta-/heptadiagonal system bands (Float64 for numerical stability).
-    # d3/ld3 are only used by the 3rd-order (heptadiagonal) smoother.
+    # Pentadiagonal system bands (Float64 for numerical stability).
+    # d1-d3 hold the off-diagonals of R in the 3rd-order (QR) smoother.
     d0::Vector{Float64}
     d1::Vector{Float64}
     d2::Vector{Float64}
@@ -20,7 +20,6 @@ mutable struct WHWorkspace
     # LDL' factors
     ld1::Vector{Float64}
     ld2::Vector{Float64}
-    ld3::Vector{Float64}
     diag::Vector{Float64}
     # Solve temporaries
     rhs::Vector{Float64}
@@ -44,7 +43,6 @@ function WHWorkspace(n_max::Int)
         zeros(Float64, max(n_max - 3, 0)),# d3
         zeros(Float64, n_max - 1),        # ld1
         zeros(Float64, n_max - 2),        # ld2
-        zeros(Float64, max(n_max - 3, 0)),# ld3
         zeros(Float64, n_max),            # diag
         zeros(Float64, n_max),     # rhs
         zeros(Float64, n_max),     # z_f64
@@ -213,52 +211,35 @@ function whitsmddw!(ws::WHWorkspace,
 end
 
 # When > 0, WHSmooth! uses a pure 3rd-order difference penalty with this λ (banded
-# heptadiagonal solve) instead of the 2nd-order pentadiagonal smoother. Default
+# QR solve) instead of the 2nd-order pentadiagonal smoother. Default
 # 5e-7 is the swept optimum (median CV minimum on MTAC + Exploris; over-smoothing
 # knee at ~1e-6). Set `Pioneer.WH_ORDER3_LAMBDA[] = 0f0` to fall back to 2nd order.
 const WH_ORDER3_LAMBDA = Ref{Float32}(5f-7)
 
 """
-    build_DtD3_bands!(ws, x, n, λ)
+    rotate_row(d, δ, v) -> (d′, δ′, c, s)
 
-Compute the 7 bands (upper triangle: d0,d1,d2,d3) of λ*D₃'D₃ from x[1:n].
-D₃ is the (n-3)xn third divided-difference matrix; each row j has 4 entries
-(Newton 3rd divided difference over points x[j..j+3]) at columns j..j+3, so
-D₃'D₃ is a symmetric heptadiagonal (bandwidth-3) matrix.
+Square-root-free Givens rotation of a row with weight `δ` and leading entry `v` into a row of R with weight `d` and unit
+diagonal. `d == 0` (a point without data) takes the row over completely and leaves `δ′ = 0`.
 """
-function build_DtD3_bands!(ws::WHWorkspace, x::AbstractVector{Float32}, n::Int, λ::Float32)
-    h = ws.h; d0 = ws.d0; d1 = ws.d1; d2 = ws.d2; d3 = ws.d3
-    λ64 = Float64(λ)
-    @inbounds for i in 1:n;   d0[i] = 0.0; end
-    @inbounds for i in 1:n-1; d1[i] = 0.0; h[i] = Float64(x[i+1]) - Float64(x[i]); end
-    @inbounds for i in 1:n-2; d2[i] = 0.0; end
-    @inbounds for i in 1:n-3; d3[i] = 0.0; end
-    @inbounds for j in 1:n-3
-        h0 = h[j]; h1 = h[j+1]; h2 = h[j+2]
-        e1 = -1.0 / (h0 * (h0 + h1) * (h0 + h1 + h2))
-        e2 =  1.0 / (h0 * h1 * (h1 + h2))
-        e3 = -1.0 / ((h0 + h1) * h1 * h2)
-        e4 =  1.0 / ((h0 + h1 + h2) * (h1 + h2) * h2)
-        d0[j]   += λ64 * e1 * e1
-        d0[j+1] += λ64 * e2 * e2
-        d0[j+2] += λ64 * e3 * e3
-        d0[j+3] += λ64 * e4 * e4
-        d1[j]   += λ64 * e1 * e2
-        d1[j+1] += λ64 * e2 * e3
-        d1[j+2] += λ64 * e3 * e4
-        d2[j]   += λ64 * e1 * e3
-        d2[j+1] += λ64 * e2 * e4
-        d3[j]   += λ64 * e1 * e4
-    end
-    return nothing
+@inline function rotate_row(d::Float64, δ::Float64, v::Float64)
+    δv = δ * v
+    d′ = muladd(δv, v, d)
+    empty = d′ == 0.0                 # nothing in either row: leave both as they are
+    inv_d = 1.0 / ifelse(empty, 1.0, d′)
+    c = ifelse(empty, 1.0, d * inv_d)
+    return d′, δ * c, c, δv * inv_d
 end
 
 """
     whitsm_order3!(ws, x, b, w, n, λ)
 
-Zero-allocation Whittaker-Henderson smoother with a pure 3rd-order difference
-penalty via heptadiagonal (bandwidth-3) LDL' factorization — O(n), allocation-free.
-Result clamped ≥ 0 in ws.z. Requires n ≥ 4 (caller guards this).
+Whittaker-Henderson smoother with a 3rd-order divided-difference penalty: minimizes `Σ w (z - b)² + λ |D₃ z|²`. O(n),
+allocation-free. Result clamped ≥ 0 in ws.z. Requires n ≥ 4 (caller guards this).
+
+Solved as a least-squares problem, by rotating the n-3 rows of `√λ D₃` into the diagonal data rows `√w` (banded QR).
+The normal equations `(W + λ D₃'D₃) z = W b` are never formed: points a few ms apart (the Q1 slices of a 2 Da ZT cycle)
+make the entries of `λ D₃'D₃` ~1e18 times the data weights, and Float64 then loses the data.
 """
 function whitsm_order3!(ws::WHWorkspace,
                         x::AbstractVector{Float32},
@@ -266,55 +247,65 @@ function whitsm_order3!(ws::WHWorkspace,
                         w::AbstractVector{Float32},
                         n::Int,
                         λ::Float32)
-    d0 = ws.d0; d1 = ws.d1; d2 = ws.d2; d3 = ws.d3
-    ld1 = ws.ld1; ld2 = ws.ld2; ld3 = ws.ld3
-    diag = ws.diag; rhs = ws.rhs; z64 = ws.z_f64; z = ws.z
+    # Finished rows of R: unit diagonal, off-diagonals r1-r3, right-hand side q
+    r1 = ws.d1; r2 = ws.d2; r3 = ws.d3; q = ws.rhs; z = ws.z
+    λ64 = Float64(λ)
 
-    build_DtD3_bands!(ws, x, n, λ)
-    @inbounds for i in 1:n
-        d0[i] += Float64(w[i])
-        rhs[i] = Float64(w[i]) * Float64(b[i])
-    end
-
-    # LDL' factorization (bandwidth 3). L unit-lower with ld1[i]=L[i+1,i],
-    # ld2[i]=L[i+2,i], ld3[i]=L[i+3,i]; diag[i]=D[i].
     @inbounds begin
-        diag[1] = d0[1]
-        ld1[1] = d1[1] / diag[1]
-        diag[2] = d0[2] - ld1[1]^2 * diag[1]
-        ld2[1] = d2[1] / diag[1]
-        ld1[2] = (d1[2] - ld2[1] * diag[1] * ld1[1]) / diag[2]
-        diag[3] = d0[3] - ld1[2]^2 * diag[2] - ld2[1]^2 * diag[1]
-        for i in 4:n
-            ld3[i-3] = d3[i-3] / diag[i-3]
-            ld2[i-2] = (d2[i-2] - ld3[i-3] * diag[i-3] * ld1[i-3]) / diag[i-2]
-            ld1[i-1] = (d1[i-1] - ld2[i-2] * diag[i-2] * ld1[i-2]
-                                - ld3[i-3] * diag[i-3] * ld2[i-3]) / diag[i-1]
-            diag[i] = d0[i] - ld1[i-1]^2 * diag[i-1] - ld2[i-2]^2 * diag[i-2] - ld3[i-3]^2 * diag[i-3]
-        end
-    end
+        # Penalty row j meets rows j to j+3 of R. Row j is then finished; the others are carried in locals: rows A, B, C
+        # with weight d, off-diagonals a1, a2, b1 (later rows have not filled in yet) and right-hand side q.
+        dA = Float64(w[1]); dB = Float64(w[2]); dC = Float64(w[3])
+        qA = Float64(b[1]); qB = Float64(b[2]); qC = Float64(b[3])
+        a1 = a2 = b1 = 0.0
+        h0 = Float64(x[2]) - Float64(x[1])
+        h1 = Float64(x[3]) - Float64(x[2])
+        for j in 1:n-3
+            h2 = Float64(x[j+3]) - Float64(x[j+2])
+            h01 = h0 + h1; h12 = h1 + h2; h012 = h01 + h2
+            # Row j of D₃ times its common denominator, which moves into the row's weight δ
+            v0 = -h1 * h2 * h12
+            v1 = h2 * h01 * h012
+            v2 = -h0 * h12 * h012
+            v3 = h0 * h1 * h01
+            den = v3 * h2 * h12 * h012
+            δ = λ64 / (den * den)
 
-    # Forward solve L y' = rhs
-    @inbounds begin
-        z64[1] = rhs[1]
-        z64[2] = rhs[2] - ld1[1] * z64[1]
-        z64[3] = rhs[3] - ld1[2] * z64[2] - ld2[1] * z64[1]
-        for i in 4:n
-            z64[i] = rhs[i] - ld1[i-1] * z64[i-1] - ld2[i-2] * z64[i-2] - ld3[i-3] * z64[i-3]
+            dA, δ, c, s = rotate_row(dA, δ, v0)
+            t1 = muladd(-v0, a1, v1); t2 = muladd(-v0, a2, v2); y = -v0 * qA
+            r1[j] = muladd(c, a1, s * v1)
+            r2[j] = muladd(c, a2, s * v2)
+            r3[j] = s * v3
+            q[j] = c * qA
+
+            dB, δ, c, s = rotate_row(dB, δ, t1)
+            a1 = muladd(c, b1, s * t2); a2 = s * v3
+            v2 = muladd(-t1, b1, t2); v = muladd(-t1, qB, y)
+            qA = muladd(c, qB, s * y)
+
+            dC, δ, c, s = rotate_row(dC, δ, v2)
+            b1 = s * v3
+            y = muladd(-v2, qC, v)
+            qB = muladd(c, qC, s * v)
+
+            dD, _, c, s = rotate_row(Float64(w[j+3]), δ, v3)
+            qC = muladd(c, Float64(b[j+3]), s * y)
+
+            dA = dB; dB = dC; dC = dD
+            h0 = h1; h1 = h2
         end
-    end
-    # Diagonal solve
-    @inbounds for i in 1:n
-        z64[i] /= diag[i]
-    end
-    # Back solve L' z = y''
-    @inbounds for i in n-1:-1:1
-        z64[i] -= ld1[i] * z64[i+1]
-        if i + 2 <= n; z64[i] -= ld2[i] * z64[i+2]; end
-        if i + 3 <= n; z64[i] -= ld3[i] * z64[i+3]; end
-    end
-    @inbounds for i in 1:n
-        z[i] = max(Float32(z64[i]), 0f0)
+
+        # Back substitution, from the three rows still in locals
+        z3 = qC
+        z2 = muladd(-b1, z3, qB)
+        z1 = muladd(-a2, z3, muladd(-a1, z2, qA))
+        z[n] = max(Float32(z3), 0f0)
+        z[n-1] = max(Float32(z2), 0f0)
+        z[n-2] = max(Float32(z1), 0f0)
+        for i in n-3:-1:1
+            z0 = muladd(-r3[i], z3, muladd(-r2[i], z2, muladd(-r1[i], z1, q[i])))
+            z[i] = max(Float32(z0), 0f0)
+            z3 = z2; z2 = z1; z1 = z0
+        end
     end
     return nothing
 end
