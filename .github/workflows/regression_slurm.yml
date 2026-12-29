@@ -458,6 +458,14 @@ jobs:
           metrics_job_list="$job_id_dir/metrics.ids"
           search_job_list="$job_id_dir/search.ids"
 
+          # The cluster has just written these lists; the mounted copy can lag behind it.
+          for _ in {1..24}; do
+            if [ -s "$metrics_job_list" ] && [ -s "$search_job_list" ]; then
+              break
+            fi
+            sleep 5
+          done
+
           if [ ! -f "$metrics_job_list" ]; then
             echo "Metrics job ID list not found at $metrics_job_list" >&2
             exit 1
