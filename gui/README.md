@@ -82,7 +82,8 @@ All three are properties of the packaged distribution, not of this app:
   it does *not* override an inherited value. This app invokes `bin/SearchDIA`
   directly and sets both variables itself:
   - `JULIA_NUM_THREADS` — the sidebar thread count.
-  - `JULIA_NUM_GC_THREADS` — `(threads + 1) / 2` then `,1`, matching the
+  - `JULIA_NUM_GC_THREADS` — `(threads + 1) / 2` then `,0` (no concurrent
+    GC sweep thread; it caused intermittent crashes), matching the
     wrapper's own formula. Note the name: `JULIA_GC_THREADS` is **not** a Julia
     variable and is silently ignored, leaving GC threads at the full worker
     count. Verified with `Threads.ngcthreads()`.

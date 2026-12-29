@@ -1,4 +1,9 @@
 #!/bin/bash
+# ©2026 Washington University
+#
+# This file is part of Pioneer.jl and is licensed under the
+# Washington University non-commercial research license.
+# See the LICENSE file in the project root for full terms.
 
 resolve_script_dir() {
     local script_path="$1"
@@ -199,7 +204,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Auto-set GC threads to half of user threads (mark threads, 1 sweep thread)
+# Auto-set GC threads to half of user threads (mark threads, no concurrent sweep thread)
 if [[ "$JULIA_NUM_THREADS" =~ ^[0-9]+$ ]]; then
     _THREAD_COUNT="$JULIA_NUM_THREADS"
 else
@@ -216,14 +221,11 @@ _GC_MARK_THREADS=$(( (_THREAD_COUNT + 1) / 2 ))
 if [ "$_GC_MARK_THREADS" -lt 1 ]; then
     _GC_MARK_THREADS=1
 fi
-# Library builds run without the concurrent sweep thread: with it, large builds intermittently crashed
-# (SIGSEGV) in the threaded fragment-index builder, and it gives no measurable speedup.
-if [[ "$SUBCOMMAND" == "predict" || "$SUBCOMMAND" == "build" ]]; then
-    _GC_SWEEP_THREADS=0
-else
-    _GC_SWEEP_THREADS=1
-fi
-export JULIA_NUM_GC_THREADS="${_GC_MARK_THREADS},${_GC_SWEEP_THREADS}"
+# No concurrent GC sweep thread (`,0`) for any subcommand. With one (`,1`), Julia 1.12 crashed intermittently
+# (SIGSEGV from GC heap corruption): first in threaded library builds, later in searches. A GC stress test
+# crashed in 17 of 91 ten-minute runs with it and in 0 of 375 without, and it gives no measurable speedup
+# (48-run search, 33 alternating runs: median 1,229 s with it, 1,228 s without).
+export JULIA_NUM_GC_THREADS="${_GC_MARK_THREADS},0"
 
 # Check if subcommand was provided
 if [[ -z "$SUBCOMMAND" ]]; then
